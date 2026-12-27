@@ -1,0 +1,322 @@
+//! Hermit DOOM entry point.
+//!
+//! Wires host effects (`Fs`, `Process`, `Clock`, `Video`, `Input`) and runs
+//! the 35 Hz DOOM game loop with strict Linear resource ownership.
+
+import std.alloc
+import std.vec
+import std.fs
+import std.process
+import math.fixed
+import math.trig
+import wad.wad
+import wad.textures
+import level.level
+import render.framebuffer
+import render.renderer
+import platform.platform
+import platform.x11
+import platform.clock
+import platform.headless
+import game.game
+
+const TIC_MS: u64 = 28 // ~35 Hz (1000 / 35)
+
+struct CliConfig : Free {
+  iwad_path: Slice<u8, Static>,
+  screenshot_path: Slice<u8, Static>,
+  record_rgb_path: Slice<u8, Static>,
+  has_screenshot: bool,
+  has_record_rgb: bool,
+  headless: bool,
+  demo: bool,
+  show_title: bool,
+  max_frames: i32,
+  map_num: i32,
+}
+
+fn parse_positive_int<R: Region>(s: Slice<u8, R>, fallback: i32) -> i32 {
+  if s.len() == 0 {
+    return fallback
+  }
+  var acc: i32 = 0
+  var i: usize = 0
+  while i < s.len() {
+    let ch = s.get(i)
+    if ch < '0' || ch > '9' {
+      return fallback
+    }
+    acc = acc * 10 + ((ch - '0') as i32)
+    i = i + 1
+  }
+  return acc
+}
+
+fn parse_map_arg<R: Region>(s: Slice<u8, R>) -> i32 {
+  // Accept "E1M1".."E1M9" or "1".."9"
+  if s.len() == 4 && (s.get(0) == 'E' || s.get(0) == 'e') && s.get(1) == '1' && (s.get(2) == 'M' || s.get(2) == 'm') {
+    let d = s.get(3)
+    if d >= '1' && d <= '9' {
+      return (d - '0') as i32
+    }
+  }
+  let n = parse_positive_int(s, 1)
+  if n >= 1 && n <= 9 {
+    return n
+  }
+  return 1
+}
+
+fn parse_cli() uses Process -> CliConfig {
+  var cfg = CliConfig {
+    iwad_path: "doom1.wad",
+    screenshot_path: "",
+    record_rgb_path: "",
+    has_screenshot: false,
+    has_record_rgb: false,
+    headless: false,
+    demo: false,
+    show_title: false,
+    max_frames: 10,
+    map_num: 1,
+  }
+  let argc = Process.arg_count()
+  var i: usize = 1
+  while i < argc {
+    let arg = Process.arg(i)
+    if slice_eq(arg, "--headless") {
+      cfg.headless = true
+    } else if slice_eq(arg, "--demo") {
+      cfg.demo = true
+      cfg.headless = true
+      cfg.show_title = true
+    } else if slice_eq(arg, "--title") {
+      cfg.show_title = true
+    } else if (slice_eq(arg, "--iwad") || slice_eq(arg, "-iwad")) && i + 1 < argc {
+      i = i + 1
+      cfg.iwad_path = Process.arg(i)
+    } else if (slice_eq(arg, "--map") || slice_eq(arg, "-warp")) && i + 1 < argc {
+      i = i + 1
+      cfg.map_num = parse_map_arg(Process.arg(i))
+    } else if slice_eq(arg, "--frames") && i + 1 < argc {
+      i = i + 1
+      cfg.max_frames = parse_positive_int(Process.arg(i), 10)
+    } else if slice_eq(arg, "--screenshot") && i + 1 < argc {
+      i = i + 1
+      cfg.screenshot_path = Process.arg(i)
+      cfg.has_screenshot = true
+    } else if slice_eq(arg, "--record-rgb") && i + 1 < argc {
+      i = i + 1
+      cfg.record_rgb_path = Process.arg(i)
+      cfg.has_record_rgb = true
+    }
+    i = i + 1
+  }
+  return cfg
+}
+
+fn run_game_loop_with_rec(
+  wad: &Wad,
+  tex: &Textures,
+  trig: &TrigTables,
+  cfg: CliConfig,
+  rec_file: &!File,
+  do_record: bool
+) uses Fs, Video, Input, Clock -> bool {
+  var renderer = Renderer.new()
+  var fb = Framebuffer.new()
+  var rec_scratch: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+  var current_map = cfg.map_num
+  var first_map = true
+  var running = true
+  var rec_ok = true
+
+  while running && Video.is_open() {
+    let want_title = cfg.show_title && first_map
+    first_map = false
+
+    match GameState.load(wad, tex, 1, current_map, want_title) {
+      Err { .. } => {
+        print("hermit-doom: failed to load map\n")
+        running = false
+      }
+      Ok { game } => {
+        var g = game
+        while running && Video.is_open() && !g.exited_level() {
+          let t0 = Clock.now_ms()
+          let inp = Input.poll()
+          if inp.quit {
+            running = false
+            break
+          }
+          g.step(wad, tex, trig, inp)
+          g.render(wad, tex, trig, renderer, fb)
+          if do_record && rec_ok {
+            rec_ok = fb.write_rgb24_frame(rec_file, rec_scratch)
+          }
+          with f = &fb {
+            Video.present(f.as_rgb_slice(), SCREEN_W, SCREEN_H)
+          }
+          let elapsed = Clock.now_ms() - t0
+          if elapsed < TIC_MS {
+            Clock.sleep_ms(TIC_MS - elapsed)
+          }
+        }
+        if g.exited_level() {
+          current_map = g.next_map_num()
+        }
+        GameState.free(g)
+      }
+    }
+  }
+
+  var shot_ok = rec_ok
+  if cfg.has_screenshot {
+    shot_ok = shot_ok && fb.write_ppm(cfg.screenshot_path)
+  }
+
+  Vec.free(rec_scratch)
+  Framebuffer.free(fb)
+  Renderer.free(renderer)
+  return shot_ok
+}
+
+fn run_game_loop(
+  wad: &Wad,
+  tex: &Textures,
+  trig: &TrigTables,
+  cfg: CliConfig
+) uses Fs, Video, Input, Clock -> bool {
+  if cfg.has_record_rgb {
+    match Fs.open(cfg.record_rgb_path, OpenMode.Write) {
+      Err { .. } => {
+        print("hermit-doom: failed to open record output file\n")
+        return false
+      }
+      Ok { file } => {
+        var f = file
+        let ok = run_game_loop_with_rec(wad, tex, trig, cfg, f, true)
+        let closed = Fs.close(f)
+        return ok && closed
+      }
+    }
+  }
+  var renderer = Renderer.new()
+  var fb = Framebuffer.new()
+  var current_map = cfg.map_num
+  var first_map = true
+  var running = true
+
+  while running && Video.is_open() {
+    let want_title = cfg.show_title && first_map
+    first_map = false
+
+    match GameState.load(wad, tex, 1, current_map, want_title) {
+      Err { .. } => {
+        print("hermit-doom: failed to load map\n")
+        running = false
+      }
+      Ok { game } => {
+        var g = game
+        while running && Video.is_open() && !g.exited_level() {
+          let t0 = Clock.now_ms()
+          let inp = Input.poll()
+          if inp.quit {
+            running = false
+            break
+          }
+          g.step(wad, tex, trig, inp)
+          g.render(wad, tex, trig, renderer, fb)
+          with f = &fb {
+            Video.present(f.as_rgb_slice(), SCREEN_W, SCREEN_H)
+          }
+          let elapsed = Clock.now_ms() - t0
+          if elapsed < TIC_MS {
+            Clock.sleep_ms(TIC_MS - elapsed)
+          }
+        }
+        if g.exited_level() {
+          current_map = g.next_map_num()
+        }
+        GameState.free(g)
+      }
+    }
+  }
+
+  var shot_ok = true
+  if cfg.has_screenshot {
+    shot_ok = fb.write_ppm(cfg.screenshot_path)
+  }
+
+  Framebuffer.free(fb)
+  Renderer.free(renderer)
+  return shot_ok
+}
+
+fn run_app() uses Fs, Process {
+  let cfg = parse_cli()
+  print("Hermit DOOM (GPL-2.0) — loading WAD...\n")
+
+  match wad_load(cfg.iwad_path) {
+    Err { .. } => {
+      print("hermit-doom: failed to load WAD file (expected doom1.wad)\n")
+      Process.exit(1)
+    }
+    Ok { wad } => {
+      let tex = Textures.load(wad)
+      let trig = TrigTables.new()
+
+      var exit_code: i32 = 0
+      if cfg.headless {
+        var hv = HeadlessVideo.new(cfg.max_frames)
+        var hi = ScriptedInput.new()
+        if cfg.demo {
+          hi = ScriptedInput.demo()
+        }
+        var hc = FakeClock.new()
+        var shot_ok = true
+        with hv: Video, hi: Input, hc: Clock {
+          shot_ok = run_game_loop(wad, tex, trig, cfg)
+        }
+        if cfg.has_screenshot || cfg.has_record_rgb {
+          if shot_ok {
+            print("hermit-doom: wrote capture output\n")
+          } else {
+            print("hermit-doom: failed to write capture output\n")
+            exit_code = 1
+          }
+        }
+      } else {
+        match X11Display.open() {
+          Err => {
+            print("hermit-doom: failed to open X11 display (try --headless)\n")
+            exit_code = 1
+          }
+          Ok { display } => {
+            var x11 = display
+            let clk = PosixClock.new()
+            with x11: Video, x11: Input, clk: Clock {
+              let _ = run_game_loop(wad, tex, trig, cfg)
+            }
+            X11Display.close(x11)
+          }
+        }
+      }
+
+      TrigTables.free(trig)
+      Textures.free(tex)
+      Wad.free(wad)
+      if exit_code != 0 {
+        Process.exit(exit_code)
+      }
+    }
+  }
+}
+
+fn main() {
+  let fs = SystemFs.new()
+  let proc = SystemProcess.new()
+  with fs: Fs, proc: Process {
+    run_app()
+  }
+}

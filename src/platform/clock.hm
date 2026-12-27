@@ -1,0 +1,39 @@
+//! POSIX monotonic clock and sleep handler implementing `Clock`.
+
+import C "<time.h>"
+import unsafe
+import platform.platform
+
+export {
+  PosixClock,
+  PosixClock.new,
+  PosixClock.now_ms,
+  PosixClock.sleep_ms,
+}
+
+struct PosixClock : Clock {
+  fn new() -> PosixClock {
+    return PosixClock {}
+  }
+
+  fn now_ms(&self) -> u64 {
+    var ts = C.timespec.zeroed()
+    let rc = unsafe C.clock_gettime(C.CLOCK_MONOTONIC, Ptr.of(ts))
+    if rc != 0 {
+      return 0
+    }
+    let sec: u64 = ts.tv_sec as u64
+    let nsec: u64 = ts.tv_nsec as u64
+    return sec * 1000 + nsec / 1000000
+  }
+
+  fn sleep_ms(&self, ms: u64) {
+    if ms == 0 {
+      return
+    }
+    var req = C.timespec.zeroed()
+    req.tv_sec = (ms / 1000) as C.Long
+    req.tv_nsec = ((ms % 1000) * 1000000) as C.Long
+    unsafe C.nanosleep(ConstPtr.of(req), Ptr.null())
+  }
+}

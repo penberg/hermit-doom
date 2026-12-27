@@ -1,0 +1,591 @@
+//! Palettes, colormaps, composite wall textures, flats, and sprite/patch lookup.
+
+import std.alloc
+import std.vec
+import wad.wad
+
+export {
+  NUM_PALETTES,
+  NUM_COLORMAPS,
+  FLAT_SIZE,
+  WallTexture,
+  PatchHeader,
+  read_patch_header,
+  Textures,
+  Textures.load,
+  Textures.palette_rgb,
+  Textures.shade,
+  Textures.find_texture,
+  Textures.find_flat,
+  Textures.sky_flat_id,
+  Textures.sky_tex_id,
+  Textures.texture_info,
+  Textures.texture_pixel,
+  Textures.texture_opaque,
+  Textures.flat_lump_idx,
+  Textures.animate_flat,
+  Textures.find_sprite_lump,
+  Textures.stbar_lump,
+  Textures.starms_lump,
+  Textures.titlepic_lump,
+  Textures.tall_num_lump,
+  Textures.tall_percent_lump,
+  Textures.small_num_lump,
+  Textures.face_lump,
+  Textures.free,
+}
+
+const NUM_PALETTES: usize = 14
+const NUM_COLORMAPS: usize = 34
+const FLAT_SIZE: usize = 64
+
+struct WallTexture : Free {
+  name: LumpName,
+  width: i32,
+  height: i32,
+  data_offset: usize,
+}
+
+struct PatchHeader : Free {
+  width: i32,
+  height: i32,
+  left_offset: i32,
+  top_offset: i32,
+}
+
+fn read_patch_header<R: Region>(data: Slice<u8, R>) -> PatchHeader {
+  if data.len() < 8 {
+    return PatchHeader { width: 0, height: 0, left_offset: 0, top_offset: 0 }
+  }
+  return PatchHeader {
+    width: read_i16_le(data, 0) as i32,
+    height: read_i16_le(data, 2) as i32,
+    left_offset: read_i16_le(data, 4) as i32,
+    top_offset: read_i16_le(data, 6) as i32,
+  }
+}
+
+// Blit a single DOOM column-post patch onto a column-major texture buffer.
+fn composite_patch<R: Region>(
+  patch: Slice<u8, R>,
+  origin_x: i32,
+  origin_y: i32,
+  tex_w: i32,
+  tex_h: i32,
+  base_off: usize,
+  pixels: &!Vec<u8, SystemAllocator>,
+  opaque: &!Vec<u8, SystemAllocator>
+) {
+  if patch.len() < 8 {
+    return
+  }
+  let pw = read_i16_le(patch, 0) as i32
+  if pw <= 0 || patch.len() < 8 + (pw as usize) * 4 {
+    return
+  }
+  var col: i32 = 0
+  while col < pw {
+    let dest_x = origin_x + col
+    if dest_x >= 0 && dest_x < tex_w {
+      let col_off_i32 = read_i32_le(patch, 8 + (col as usize) * 4)
+      if col_off_i32 >= 0 && (col_off_i32 as usize) < patch.len() {
+        var pos: usize = col_off_i32 as usize
+        while pos < patch.len() {
+          let topdelta = patch.get(pos)
+          if topdelta == 0xFF {
+            break
+          }
+          if pos + 3 >= patch.len() {
+            break
+          }
+          let length = patch.get(pos + 1) as i32
+          // Skip topdelta, length, and 1 unused padding byte.
+          let src_base = pos + 3
+          if src_base + (length as usize) + 1 > patch.len() {
+            break
+          }
+          var row: i32 = 0
+          while row < length {
+            let dest_y = origin_y + (topdelta as i32) + row
+            if dest_y >= 0 && dest_y < tex_h {
+              let idx = base_off + (dest_x as usize) * (tex_h as usize) + (dest_y as usize)
+              pixels.set(idx, patch.get(src_base + (row as usize)))
+              opaque.set(idx, 1)
+            }
+            row = row + 1
+          }
+          pos = src_base + (length as usize) + 1
+        }
+      }
+    }
+    col = col + 1
+  }
+}
+
+fn load_texture_lump(
+  wad: &Wad,
+  lump_idx: i32,
+  pnames: &Vec<i32, SystemAllocator>,
+  textures: &!Vec<WallTexture, SystemAllocator>,
+  tex_pixels: &!Vec<u8, SystemAllocator>,
+  tex_opaque: &!Vec<u8, SystemAllocator>
+) {
+  if lump_idx < 0 {
+    return
+  }
+  with w = &wad {
+    let data = w.lump_slice(lump_idx as usize)
+    if data.len() < 4 {
+      return
+    }
+    let count = read_i32_le(data, 0)
+    if count <= 0 {
+      return
+    }
+    var i: usize = 0
+    while i < (count as usize) {
+      let off_pos = 4 + i * 4
+      if off_pos + 4 > data.len() {
+        break
+      }
+      let tex_off_i = read_i32_le(data, off_pos)
+      if tex_off_i < 0 || (tex_off_i as usize) + 22 > data.len() {
+        i = i + 1
+        continue
+      }
+      let toff = tex_off_i as usize
+      let name = lump_name_from_wad(data, toff)
+      let width = read_i16_le(data, toff + 12) as i32
+      let height = read_i16_le(data, toff + 14) as i32
+      let patch_count = read_i16_le(data, toff + 20) as i32
+
+      let base_off = tex_pixels.len()
+      var area: usize = 0
+      if width > 0 && height > 0 {
+        area = (width as usize) * (height as usize)
+      }
+      assert(tex_pixels.resize(base_off + area, 0))
+      assert(tex_opaque.resize(base_off + area, 0))
+
+      var p: i32 = 0
+      while p < patch_count {
+        let poff = toff + 22 + (p as usize) * 10
+        if poff + 10 > data.len() {
+          break
+        }
+        let ox = read_i16_le(data, poff) as i32
+        let oy = read_i16_le(data, poff + 2) as i32
+        let pidx = read_i16_le(data, poff + 4) as i32
+        if pidx >= 0 && (pidx as usize) < pnames.len() {
+          let pl_idx = pnames.get(pidx as usize)
+          if pl_idx >= 0 {
+            let patch_bytes = w.lump_slice(pl_idx as usize)
+            composite_patch(patch_bytes, ox, oy, width, height, base_off, tex_pixels, tex_opaque)
+          }
+        }
+        p = p + 1
+      }
+
+      assert(textures.push(WallTexture {
+        name: name,
+        width: width,
+        height: height,
+        data_offset: base_off,
+      }))
+      i = i + 1
+    }
+  }
+}
+
+/// Preloaded palette, colormap, wall texture atlas, flat index, and HUD patch IDs.
+struct Textures : Linear {
+  // 14 * 256 packed 0x00RRGGBB colors
+  palettes: Vec<u32, SystemAllocator>,
+  // 34 * 256 shade lookup bytes
+  colormaps: Vec<u8, SystemAllocator>,
+  // Composite wall textures
+  textures: Vec<WallTexture, SystemAllocator>,
+  tex_pixels: Vec<u8, SystemAllocator>,
+  tex_opaque: Vec<u8, SystemAllocator>,
+  // Flats (names + WAD lump indices)
+  flat_names: Vec<LumpName, SystemAllocator>,
+  flat_lumps: Vec<usize, SystemAllocator>,
+  sky_flat: i32,
+  sky_tex: i32,
+  // Sprite range in WAD
+  sprite_start: usize,
+  sprite_end: usize,
+  // Cached HUD / UI lump indices (-1 if missing)
+  stbar: i32,
+  starms: i32,
+  titlepic: i32,
+  tall_percent: i32,
+  tall_nums: Vec<i32, SystemAllocator>,
+  small_nums: Vec<i32, SystemAllocator>,
+  faces: Vec<i32, SystemAllocator>,
+  // Animated flat IDs for toxic slime (NUKAGE1..3)
+  nukage1: i32,
+  nukage2: i32,
+  nukage3: i32,
+
+  fn load(wad: &Wad) -> Textures {
+    // 1. PLAYPAL
+    var palettes: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(palettes.resize(NUM_PALETTES * 256, 0))
+    let pal_lump = wad.find_lump(lump_name_from_slice("PLAYPAL"))
+    if pal_lump >= 0 {
+      with w = &wad {
+        let pdata = w.lump_slice(pal_lump as usize)
+        var idx: usize = 0
+        while idx < NUM_PALETTES * 256 && idx * 3 + 2 < pdata.len() {
+          let r: u32 = pdata.get(idx * 3) as u32
+          let g: u32 = pdata.get(idx * 3 + 1) as u32
+          let b: u32 = pdata.get(idx * 3 + 2) as u32
+          palettes.set(idx, (r << 16) | (g << 8) | b)
+          idx = idx + 1
+        }
+      }
+    }
+
+    // 2. COLORMAP
+    var colormaps: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(colormaps.resize(NUM_COLORMAPS * 256, 0))
+    let cm_lump = wad.find_lump(lump_name_from_slice("COLORMAP"))
+    if cm_lump >= 0 {
+      with w = &wad {
+        let cdata = w.lump_slice(cm_lump as usize)
+        var i: usize = 0
+        while i < NUM_COLORMAPS * 256 && i < cdata.len() {
+          colormaps.set(i, cdata.get(i))
+          i = i + 1
+        }
+      }
+    }
+
+    // 3. PNAMES
+    var pnames: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let pnames_lump = wad.find_lump(lump_name_from_slice("PNAMES"))
+    if pnames_lump >= 0 {
+      with w = &wad {
+        let pndata = w.lump_slice(pnames_lump as usize)
+        if pndata.len() >= 4 {
+          let count = read_i32_le(pndata, 0)
+          var i: i32 = 0
+          while i < count && 4 + (i as usize) * 8 + 8 <= pndata.len() {
+            let pname = lump_name_from_wad(pndata, 4 + (i as usize) * 8)
+            assert(pnames.push(wad.find_lump(pname)))
+            i = i + 1
+          }
+        }
+      }
+    }
+
+    // 4. TEXTURE1 (and TEXTURE2 if present)
+    var textures: Vec<WallTexture, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var tex_pixels: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var tex_opaque: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let tex1_lump = wad.find_lump(lump_name_from_slice("TEXTURE1"))
+    load_texture_lump(wad, tex1_lump, pnames, textures, tex_pixels, tex_opaque)
+    let tex2_lump = wad.find_lump(lump_name_from_slice("TEXTURE2"))
+    load_texture_lump(wad, tex2_lump, pnames, textures, tex_pixels, tex_opaque)
+    Vec.free(pnames)
+
+    // 5. Flats between F_START and F_END
+    var flat_names: Vec<LumpName, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var flat_lumps: Vec<usize, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let f_start = wad.find_lump(lump_name_from_slice("F_START"))
+    let f_end = wad.find_lump(lump_name_from_slice("F_END"))
+    if f_start >= 0 && f_end > f_start {
+      var fi: usize = (f_start as usize) + 1
+      while fi < (f_end as usize) {
+        let info = wad.lump_info(fi)
+        if info.size == 4096 {
+          assert(flat_names.push(info.name))
+          assert(flat_lumps.push(fi))
+        }
+        fi = fi + 1
+      }
+    }
+
+    // 6. Sprite lump range S_START .. S_END
+    var s_start: usize = 0
+    var s_end: usize = wad.lump_count()
+    let ss = wad.find_lump(lump_name_from_slice("S_START"))
+    let se = wad.find_lump(lump_name_from_slice("S_END"))
+    if ss >= 0 && se > ss {
+      s_start = (ss as usize) + 1
+      s_end = se as usize
+    }
+
+    // 7. HUD numbers & Doomguy faces
+    var tall_nums: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM0"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM1"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM2"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM3"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM4"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM5"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM6"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM7"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM8"))))
+    assert(tall_nums.push(wad.find_lump(lump_name_from_slice("STTNUM9"))))
+
+    var small_nums: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM0"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM1"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM2"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM3"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM4"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM5"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM6"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM7"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM8"))))
+    assert(small_nums.push(wad.find_lump(lump_name_from_slice("STYSNUM9"))))
+
+    var faces: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(faces.push(wad.find_lump(lump_name_from_slice("STFST01"))))
+    assert(faces.push(wad.find_lump(lump_name_from_slice("STFST11"))))
+    assert(faces.push(wad.find_lump(lump_name_from_slice("STFST21"))))
+    assert(faces.push(wad.find_lump(lump_name_from_slice("STFST31"))))
+    assert(faces.push(wad.find_lump(lump_name_from_slice("STFST41"))))
+    assert(faces.push(wad.find_lump(lump_name_from_slice("STFDEAD0"))))
+
+    var tex = Textures {
+      palettes: palettes,
+      colormaps: colormaps,
+      textures: textures,
+      tex_pixels: tex_pixels,
+      tex_opaque: tex_opaque,
+      flat_names: flat_names,
+      flat_lumps: flat_lumps,
+      sky_flat: -1,
+      sky_tex: -1,
+      sprite_start: s_start,
+      sprite_end: s_end,
+      stbar: wad.find_lump(lump_name_from_slice("STBAR")),
+      starms: wad.find_lump(lump_name_from_slice("STARMS")),
+      titlepic: wad.find_lump(lump_name_from_slice("TITLEPIC")),
+      tall_percent: wad.find_lump(lump_name_from_slice("STTPRCNT")),
+      tall_nums: tall_nums,
+      small_nums: small_nums,
+      faces: faces,
+      nukage1: -1,
+      nukage2: -1,
+      nukage3: -1,
+    }
+    tex.sky_flat = tex.find_flat(lump_name_from_slice("F_SKY1"))
+    tex.sky_tex = tex.find_texture(lump_name_from_slice("SKY1"))
+    tex.nukage1 = tex.find_flat(lump_name_from_slice("NUKAGE1"))
+    tex.nukage2 = tex.find_flat(lump_name_from_slice("NUKAGE2"))
+    tex.nukage3 = tex.find_flat(lump_name_from_slice("NUKAGE3"))
+    return tex
+  }
+
+  fn palette_rgb(&self, pal_idx: usize, color_idx: u8) -> u32 {
+    var p = pal_idx
+    if p >= NUM_PALETTES {
+      p = 0
+    }
+    return self.palettes.get(p * 256 + (color_idx as usize))
+  }
+
+  fn shade(&self, map_idx: i32, color_idx: u8) -> u8 {
+    var m = map_idx
+    if m < 0 {
+      m = 0
+    }
+    if m >= 32 {
+      m = 31
+    }
+    return self.colormaps.get((m as usize) * 256 + (color_idx as usize))
+  }
+
+  fn find_texture(&self, name: LumpName) -> i32 {
+    if name.is_empty() {
+      return -1
+    }
+    var i: usize = 0
+    let n = self.textures.len()
+    while i < n {
+      if self.textures.get(i).name == name {
+        return i as i32
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  fn find_flat(&self, name: LumpName) -> i32 {
+    if name.is_empty() {
+      return -1
+    }
+    var i: usize = 0
+    let n = self.flat_names.len()
+    while i < n {
+      if self.flat_names.get(i) == name {
+        return i as i32
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  fn sky_flat_id(&self) -> i32 {
+    return self.sky_flat
+  }
+
+  fn sky_tex_id(&self) -> i32 {
+    return self.sky_tex
+  }
+
+  fn texture_info(&self, tex_id: i32) -> WallTexture {
+    return self.textures.get(tex_id as usize)
+  }
+
+  fn texture_pixel(&self, tex_id: i32, col: i32, row: i32) -> u8 {
+    let info = self.textures.get(tex_id as usize)
+    if info.width <= 0 || info.height <= 0 {
+      return 0
+    }
+    var c = col % info.width
+    if c < 0 {
+      c = c + info.width
+    }
+    var r = row % info.height
+    if r < 0 {
+      r = r + info.height
+    }
+    let idx = info.data_offset + (c as usize) * (info.height as usize) + (r as usize)
+    return self.tex_pixels.get(idx)
+  }
+
+  fn texture_opaque(&self, tex_id: i32, col: i32, row: i32) -> bool {
+    let info = self.textures.get(tex_id as usize)
+    if info.width <= 0 || info.height <= 0 {
+      return false
+    }
+    var c = col % info.width
+    if c < 0 {
+      c = c + info.width
+    }
+    var r = row % info.height
+    if r < 0 {
+      r = r + info.height
+    }
+    let idx = info.data_offset + (c as usize) * (info.height as usize) + (r as usize)
+    return self.tex_opaque.get(idx) != 0
+  }
+
+  fn flat_lump_idx(&self, flat_id: i32) -> i32 {
+    if flat_id < 0 || (flat_id as usize) >= self.flat_lumps.len() {
+      return -1
+    }
+    return self.flat_lumps.get(flat_id as usize) as i32
+  }
+
+  fn animate_flat(&self, flat_id: i32, tic: i32) -> i32 {
+    if flat_id == self.nukage1 || flat_id == self.nukage2 || flat_id == self.nukage3 {
+      let step = (tic / 8) % 3
+      if step == 0 {
+        return self.nukage1
+      } else if step == 1 {
+        return self.nukage2
+      }
+      return self.nukage3
+    }
+    return flat_id
+  }
+
+  /// Find a sprite lump matching a 4-letter prefix and frame letter (e.g. `POSS`, `'A'`),
+  /// preferring rotation `rot` (`'1'..'8'`) or `'0'` (omni-directional).
+  fn find_sprite_lump(&self, wad: &Wad, b0: u8, b1: u8, b2: u8, b3: u8, frame: u8, rot: u8) -> i32 {
+    let f_up = ascii_upper(frame)
+    var fallback: i32 = -1
+    var i = self.sprite_start
+    while i < self.sprite_end {
+      let nm = wad.lump_info(i).name
+      if nm.starts_with4(b0, b1, b2, b3) {
+        let f1 = nm.byte_at(4)
+        let r1 = nm.byte_at(5)
+        let f2 = nm.byte_at(6)
+        let r2 = nm.byte_at(7)
+        if f1 == f_up {
+          if r1 == '0' || r1 == rot {
+            return i as i32
+          }
+          if fallback < 0 {
+            fallback = i as i32
+          }
+        }
+        if f2 == f_up {
+          if r2 == '0' || r2 == rot {
+            return i as i32
+          }
+          if fallback < 0 {
+            fallback = i as i32
+          }
+        }
+      }
+      i = i + 1
+    }
+    return fallback
+  }
+
+  fn stbar_lump(&self) -> i32 { return self.stbar }
+  fn starms_lump(&self) -> i32 { return self.starms }
+  fn titlepic_lump(&self) -> i32 { return self.titlepic }
+  fn tall_percent_lump(&self) -> i32 { return self.tall_percent }
+
+  fn tall_num_lump(&self, digit: i32) -> i32 {
+    if digit < 0 || digit > 9 {
+      return -1
+    }
+    return self.tall_nums.get(digit as usize)
+  }
+
+  fn small_num_lump(&self, digit: i32) -> i32 {
+    if digit < 0 || digit > 9 {
+      return -1
+    }
+    return self.small_nums.get(digit as usize)
+  }
+
+  fn face_lump(&self, health: i32) -> i32 {
+    if health <= 0 {
+      return self.faces.get(5)
+    }
+    if health >= 80 {
+      return self.faces.get(0)
+    }
+    if health >= 60 {
+      return self.faces.get(1)
+    }
+    if health >= 40 {
+      return self.faces.get(2)
+    }
+    if health >= 20 {
+      return self.faces.get(3)
+    }
+    return self.faces.get(4)
+  }
+
+  fn free(t: Textures) {
+    match t {
+      Textures {
+        palettes, colormaps, textures, tex_pixels, tex_opaque,
+        flat_names, flat_lumps, tall_nums, small_nums, faces, ..
+      } => {
+        Vec.free(palettes)
+        Vec.free(colormaps)
+        Vec.free(textures)
+        Vec.free(tex_pixels)
+        Vec.free(tex_opaque)
+        Vec.free(flat_names)
+        Vec.free(flat_lumps)
+        Vec.free(tall_nums)
+        Vec.free(small_nums)
+        Vec.free(faces)
+      }
+    }
+  }
+}

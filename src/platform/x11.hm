@@ -1,0 +1,246 @@
+//! X11 windowing, 3x nearest-neighbor scaled framebuffer presentation, and
+//! keyboard input backend implementing both `Video` and `Input` effects.
+//!
+//! All `unsafe` C FFI calls are isolated inside this module; the rest of the
+//! DOOM engine remains 100% safe Hermit.
+
+import C "<X11/Xlib.h>"
+import C "<X11/keysym.h>"
+import unsafe
+import std.alloc
+import std.vec
+import platform.platform
+
+export {
+  X11Scale,
+  X11OpenResult,
+  X11Display,
+  X11Display.open,
+  X11Display.present,
+  X11Display.is_open,
+  X11Display.poll,
+  X11Display.close,
+}
+
+const X11Scale: i32 = 3
+const WIN_W: i32 = 960
+const WIN_H: i32 = 600
+
+enum X11OpenResult {
+  Ok { display: X11Display },
+  Err,
+}
+
+/// Linear X11 display handle owning the X11 connection, window, GC, XImage, and
+/// scaled 32-bit pixel surface. Must be released explicitly with `X11Display.close`.
+struct X11Display : Linear + Video + Input {
+  dpy: RawPtr,
+  win: C.ULong,
+  gc: RawPtr,
+  image: RawPtr,
+  wm_delete: C.ULong,
+  pixels: Vec<u32, SystemAllocator>,
+  open_flag: bool,
+  keys: InputState,
+
+  fn open() -> X11OpenResult {
+    let null_dpy: C.Str = unsafe bitcast(RawPtr.null())
+    let dpy = unsafe C.XOpenDisplay(null_dpy)
+    if dpy.is_null() {
+      return X11OpenResult.Err
+    }
+    let screen = unsafe C.XDefaultScreen(dpy)
+    let root = unsafe C.XRootWindow(dpy, screen)
+    let black = unsafe C.XBlackPixel(dpy, screen)
+    let visual = unsafe C.XDefaultVisual(dpy, screen)
+    let depth = unsafe C.XDefaultDepth(dpy, screen)
+
+    let win = unsafe C.XCreateSimpleWindow(
+      dpy, root, 0, 0, WIN_W as C.UInt, WIN_H as C.UInt, 1, black, black
+    )
+    unsafe C.XStoreName(dpy, win, "Hermit DOOM")
+    var wm_delete = unsafe C.XInternAtom(dpy, "WM_DELETE_WINDOW", 0)
+    unsafe C.XSetWMProtocols(dpy, win, Ptr.of(wm_delete), 1)
+    let mask: C.Long = (C.ExposureMask | C.KeyPressMask | C.KeyReleaseMask) as C.Long
+    unsafe C.XSelectInput(dpy, win, mask)
+    unsafe C.XMapWindow(dpy, win)
+
+    let null_gcv: Ptr<C.XGCValues> = Ptr.null()
+    let gc = unsafe C.XCreateGC(dpy, win, 0, null_gcv)
+
+    var pixels: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let total: usize = (WIN_W as usize) * (WIN_H as usize)
+    if !pixels.resize(total, 0) {
+      unsafe C.XFreeGC(dpy, gc)
+      unsafe C.XDestroyWindow(dpy, win)
+      unsafe C.XCloseDisplay(dpy)
+      Vec.free(pixels)
+      return X11OpenResult.Err
+    }
+
+    let data_ptr: Ptr<C.Char> = Ptr.from_raw(pixels.as_ptr().to_raw())
+    let image = unsafe C.XCreateImage(
+      dpy,
+      visual,
+      depth as C.UInt,
+      C.ZPixmap,
+      0,
+      data_ptr,
+      WIN_W as C.UInt,
+      WIN_H as C.UInt,
+      32,
+      0
+    )
+    if image.is_null() {
+      unsafe C.XFreeGC(dpy, gc)
+      unsafe C.XDestroyWindow(dpy, win)
+      unsafe C.XCloseDisplay(dpy)
+      Vec.free(pixels)
+      return X11OpenResult.Err
+    }
+    unsafe C.XFlush(dpy)
+
+    return X11OpenResult.Ok {
+      display: X11Display {
+        dpy: dpy.to_raw(),
+        win: win,
+        gc: gc.to_raw(),
+        image: image.to_raw(),
+        wm_delete: wm_delete,
+        pixels: pixels,
+        open_flag: true,
+        keys: empty_input(),
+      },
+    }
+  }
+
+  fn present<R: Region>(&!self, rgb: Slice<u32, R>, width: i32, height: i32) {
+    if !self.open_flag {
+      return
+    }
+    // Nearest-neighbor 3x upscale from 320x200 into 960x600 XImage surface.
+    var y: i32 = 0
+    while y < height {
+      let src_row = (y * width) as usize
+      let dst_y0 = y * X11Scale
+      var x: i32 = 0
+      while x < width {
+        let px = rgb.get(src_row + (x as usize))
+        let dst_x0 = x * X11Scale
+        var sy: i32 = 0
+        while sy < X11Scale {
+          let row_base = ((dst_y0 + sy) * WIN_W + dst_x0) as usize
+          self.pixels.set(row_base, px)
+          self.pixels.set(row_base + 1, px)
+          self.pixels.set(row_base + 2, px)
+          sy = sy + 1
+        }
+        x = x + 1
+      }
+      y = y + 1
+    }
+    let dpy: Ptr<C.Display> = Ptr.from_raw(self.dpy)
+    let gc: Ptr<C._XGC> = Ptr.from_raw(self.gc)
+    let img: Ptr<C.XImage> = Ptr.from_raw(self.image)
+    unsafe C.XPutImage(
+      dpy, self.win, gc, img,
+      0, 0, 0, 0, WIN_W as C.UInt, WIN_H as C.UInt
+    )
+    unsafe C.XFlush(dpy)
+  }
+
+  fn is_open(&self) -> bool {
+    return self.open_flag
+  }
+
+  fn apply_key(&!self, sym: C.ULong, pressed: bool) {
+    let ks = sym as C.Int
+    if pressed {
+      self.keys.any_key = true
+    }
+    if ks == C.XK_Escape || ks == C.XK_q || ks == C.XK_Q {
+      if pressed {
+        self.keys.quit = true
+        self.open_flag = false
+      }
+    } else if ks == C.XK_w || ks == C.XK_W || ks == C.XK_Up {
+      self.keys.forward = pressed
+    } else if ks == C.XK_s || ks == C.XK_S || ks == C.XK_Down {
+      self.keys.backward = pressed
+    } else if ks == C.XK_a || ks == C.XK_A {
+      self.keys.strafe_left = pressed
+    } else if ks == C.XK_d || ks == C.XK_D {
+      self.keys.strafe_right = pressed
+    } else if ks == C.XK_Left {
+      self.keys.turn_left = pressed
+    } else if ks == C.XK_Right {
+      self.keys.turn_right = pressed
+    } else if ks == C.XK_Shift_L || ks == C.XK_Shift_R {
+      self.keys.run = pressed
+    } else if ks == C.XK_Control_L || ks == C.XK_Control_R || ks == C.XK_f || ks == C.XK_F {
+      self.keys.fire = pressed
+    } else if ks == C.XK_e || ks == C.XK_E || ks == C.XK_space || ks == C.XK_Return {
+      self.keys.use_pressed = pressed
+    } else if ks == C.XK_Tab {
+      self.keys.automap_toggle = pressed
+    } else if pressed && ks == C.XK_1 {
+      self.keys.weapon_select = 1
+    } else if pressed && ks == C.XK_2 {
+      self.keys.weapon_select = 2
+    } else if pressed && ks == C.XK_3 {
+      self.keys.weapon_select = 3
+    } else if pressed && ks == C.XK_4 {
+      self.keys.weapon_select = 4
+    }
+  }
+
+  fn poll(&!self) -> InputState {
+    self.keys.weapon_select = 0
+    self.keys.any_key = false
+    let dpy: Ptr<C.Display> = Ptr.from_raw(self.dpy)
+    while unsafe C.XPending(dpy) > 0 {
+      var ev = C.XEvent.zeroed()
+      unsafe C.XNextEvent(dpy, Ptr.of(ev))
+      if ev.type == C.KeyPress {
+        var ke = ev.xkey
+        let sym = unsafe C.XLookupKeysym(Ptr.of(ke), 0)
+        self.apply_key(sym, true)
+      } else if ev.type == C.KeyRelease {
+        // Filter X11 synthetic auto-repeat (KeyRelease immediately followed by KeyPress with same time & keycode).
+        var is_repeat = false
+        if unsafe C.XPending(dpy) > 0 {
+          var next_ev = C.XEvent.zeroed()
+          unsafe C.XPeekEvent(dpy, Ptr.of(next_ev))
+          if next_ev.type == C.KeyPress && next_ev.xkey.time == ev.xkey.time && next_ev.xkey.keycode == ev.xkey.keycode {
+            unsafe C.XNextEvent(dpy, Ptr.of(next_ev))
+            is_repeat = true
+          }
+        }
+        if !is_repeat {
+          var ke = ev.xkey
+          let sym = unsafe C.XLookupKeysym(Ptr.of(ke), 0)
+          self.apply_key(sym, false)
+        }
+      } else if ev.type == C.ClientMessage {
+        self.keys.quit = true
+        self.open_flag = false
+      }
+    }
+    return self.keys
+  }
+
+  fn close(disp: X11Display) {
+    match disp {
+      X11Display { dpy, win, gc, image, pixels, .. } => {
+        // Free the XImage header only; `pixels` is freed cleanly by `Vec.free`.
+        let dp: Ptr<C.Display> = Ptr.from_raw(dpy)
+        let gp: Ptr<C._XGC> = Ptr.from_raw(gc)
+        unsafe C.XFree(image)
+        unsafe C.XFreeGC(dp, gp)
+        unsafe C.XDestroyWindow(dp, win)
+        unsafe C.XCloseDisplay(dp)
+        Vec.free(pixels)
+      }
+    }
+  }
+}

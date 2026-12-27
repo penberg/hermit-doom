@@ -1,0 +1,316 @@
+//! 320x200 palette-indexed and 32-bit RGB framebuffer, patch blitter,
+//! vector line drawing, and PPM image writer.
+
+import std.alloc
+import std.vec
+import std.fs
+import wad.wad
+import wad.textures
+
+export {
+  SCREEN_W,
+  SCREEN_H,
+  VIEW_H,
+  STBAR_H,
+  Framebuffer,
+  Framebuffer.new,
+  Framebuffer.clear,
+  Framebuffer.set_pixel,
+  Framebuffer.get_pixel,
+  Framebuffer.fill_rect,
+  Framebuffer.draw_line,
+  Framebuffer.draw_patch,
+  Framebuffer.draw_patch_scaled,
+  Framebuffer.resolve_rgb,
+  Framebuffer.as_rgb_slice,
+  Framebuffer.write_ppm,
+  Framebuffer.write_rgb24_frame,
+  Framebuffer.free,
+}
+
+const SCREEN_W: i32 = 320
+const SCREEN_H: i32 = 200
+const STBAR_H: i32 = 32
+const VIEW_H: i32 = 168
+
+/// Owns the 320x200 indexed canvas and resolved 0x00RRGGBB output surface.
+struct Framebuffer : Linear {
+  indexed: Vec<u8, SystemAllocator>,
+  rgb: Vec<u32, SystemAllocator>,
+
+  fn new() -> Framebuffer {
+    let total: usize = (SCREEN_W as usize) * (SCREEN_H as usize)
+    var indexed: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var rgb: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(indexed.resize(total, 0))
+    assert(rgb.resize(total, 0))
+    return Framebuffer { indexed: indexed, rgb: rgb }
+  }
+
+  fn clear(&!self, color: u8) {
+    let total: usize = (SCREEN_W as usize) * (SCREEN_H as usize)
+    var i: usize = 0
+    while i < total {
+      self.indexed.set(i, color)
+      i = i + 1
+    }
+  }
+
+  fn set_pixel(&!self, x: i32, y: i32, color: u8) {
+    if x < 0 || x >= SCREEN_W || y < 0 || y >= SCREEN_H {
+      return
+    }
+    let idx: usize = ((y * SCREEN_W) + x) as usize
+    self.indexed.set(idx, color)
+  }
+
+  fn get_pixel(&self, x: i32, y: i32) -> u8 {
+    if x < 0 || x >= SCREEN_W || y < 0 || y >= SCREEN_H {
+      return 0
+    }
+    return self.indexed.get(((y * SCREEN_W) + x) as usize)
+  }
+
+  fn fill_rect(&!self, x0: i32, y0: i32, w: i32, h: i32, color: u8) {
+    var cy = y0
+    let y1 = y0 + h
+    let x1 = x0 + w
+    while cy < y1 {
+      if cy >= 0 && cy < SCREEN_H {
+        var cx = x0
+        while cx < x1 {
+          if cx >= 0 && cx < SCREEN_W {
+            self.indexed.set(((cy * SCREEN_W) + cx) as usize, color)
+          }
+          cx = cx + 1
+        }
+      }
+      cy = cy + 1
+    }
+  }
+
+  /// Bresenham line drawer clipped to the 3D viewport (used for the automap).
+  fn draw_line(&!self, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, color: u8) {
+    var x0 = x0_in
+    var y0 = y0_in
+    let x1 = x1_in
+    let y1 = y1_in
+    var dx = x1 - x0
+    if dx < 0 { dx = 0 - dx }
+    var dy = y1 - y0
+    if dy < 0 { dy = 0 - dy }
+    var sx: i32 = -1
+    if x0 < x1 { sx = 1 }
+    var sy: i32 = -1
+    if y0 < y1 { sy = 1 }
+    var err = dx - dy
+    var steps: i32 = 0
+    while steps < 1024 {
+      if x0 >= 0 && x0 < SCREEN_W && y0 >= 0 && y0 < VIEW_H {
+        self.indexed.set(((y0 * SCREEN_W) + x0) as usize, color)
+      }
+      if x0 == x1 && y0 == y1 {
+        break
+      }
+      let e2 = err * 2
+      if e2 > (0 - dy) {
+        err = err - dy
+        x0 = x0 + sx
+      }
+      if e2 < dx {
+        err = err + dx
+        y0 = y0 + sy
+      }
+      steps = steps + 1
+    }
+  }
+
+  /// Blit a DOOM `patch_t` lump at `(x, y)`, respecting its `left_offset`/`top_offset`
+  /// when `use_offsets` is true.
+  fn draw_patch(&!self, wad: &Wad, lump_idx: i32, x: i32, y: i32, use_offsets: bool) {
+    if lump_idx < 0 {
+      return
+    }
+    with w = &wad {
+      let patch = w.lump_slice(lump_idx as usize)
+      if patch.len() < 8 {
+        return
+      }
+      let hdr = read_patch_header(patch)
+      if hdr.width <= 0 || patch.len() < 8 + (hdr.width as usize) * 4 {
+        return
+      }
+      var ox = x
+      var oy = y
+      if use_offsets {
+        ox = x - hdr.left_offset
+        oy = y - hdr.top_offset
+      }
+      var col: i32 = 0
+      while col < hdr.width {
+        let dest_x = ox + col
+        if dest_x >= 0 && dest_x < SCREEN_W {
+          let col_off_i = read_i32_le(patch, 8 + (col as usize) * 4)
+          if col_off_i >= 0 && (col_off_i as usize) < patch.len() {
+            var pos: usize = col_off_i as usize
+            while pos < patch.len() {
+              let topdelta = patch.get(pos)
+              if topdelta == 0xFF {
+                break
+              }
+              if pos + 3 >= patch.len() {
+                break
+              }
+              let length = patch.get(pos + 1) as i32
+              let src_base = pos + 3
+              if src_base + (length as usize) + 1 > patch.len() {
+                break
+              }
+              var row: i32 = 0
+              while row < length {
+                let dest_y = oy + (topdelta as i32) + row
+                if dest_y >= 0 && dest_y < SCREEN_H {
+                  let px = patch.get(src_base + (row as usize))
+                  self.indexed.set(((dest_y * SCREEN_W) + dest_x) as usize, px)
+                }
+                row = row + 1
+              }
+              pos = src_base + (length as usize) + 1
+            }
+          }
+        }
+        col = col + 1
+      }
+    }
+  }
+
+  /// Blit a DOOM weapon `patch_t` clipped to the 3D viewport (`y < VIEW_H`) with lighting.
+  fn draw_patch_scaled(&!self, wad: &Wad, tex: &Textures, lump_idx: i32, x: i32, y: i32, cmap: i32) {
+    if lump_idx < 0 {
+      return
+    }
+    with w = &wad {
+      let patch = w.lump_slice(lump_idx as usize)
+      if patch.len() < 8 {
+        return
+      }
+      let hdr = read_patch_header(patch)
+      if hdr.width <= 0 || patch.len() < 8 + (hdr.width as usize) * 4 {
+        return
+      }
+      let ox = x - hdr.left_offset
+      let oy = y - hdr.top_offset
+      var col: i32 = 0
+      while col < hdr.width {
+        let dest_x = ox + col
+        if dest_x >= 0 && dest_x < SCREEN_W {
+          let col_off_i = read_i32_le(patch, 8 + (col as usize) * 4)
+          if col_off_i >= 0 && (col_off_i as usize) < patch.len() {
+            var pos: usize = col_off_i as usize
+            while pos < patch.len() {
+              let topdelta = patch.get(pos)
+              if topdelta == 0xFF {
+                break
+              }
+              if pos + 3 >= patch.len() {
+                break
+              }
+              let length = patch.get(pos + 1) as i32
+              let src_base = pos + 3
+              if src_base + (length as usize) + 1 > patch.len() {
+                break
+              }
+              var row: i32 = 0
+              while row < length {
+                let dest_y = oy + (topdelta as i32) + row
+                if dest_y >= 0 && dest_y < VIEW_H {
+                  let raw_px = patch.get(src_base + (row as usize))
+                  let shaded = tex.shade(cmap, raw_px)
+                  self.indexed.set(((dest_y * SCREEN_W) + dest_x) as usize, shaded)
+                }
+                row = row + 1
+              }
+              pos = src_base + (length as usize) + 1
+            }
+          }
+        }
+        col = col + 1
+      }
+    }
+  }
+
+  /// Convert the 8-bit indexed buffer to 32-bit `0x00RRGGBB` using `PLAYPAL[pal_idx]`.
+  fn resolve_rgb(&!self, tex: &Textures, pal_idx: usize) {
+    let total: usize = (SCREEN_W as usize) * (SCREEN_H as usize)
+    var i: usize = 0
+    while i < total {
+      let c = self.indexed.get(i)
+      self.rgb.set(i, tex.palette_rgb(pal_idx, c))
+      i = i + 1
+    }
+  }
+
+  fn as_rgb_slice<R: Region>(&self in R) -> Slice<u32, R> {
+    return self.rgb.as_slice()
+  }
+
+  /// Save the current resolved RGB framebuffer as a binary P6 PPM image via `Fs`.
+  fn write_ppm<R: Region>(&self, path: Slice<u8, R>) uses Fs -> bool {
+    var out: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let total: usize = (SCREEN_W as usize) * (SCREEN_H as usize)
+    if !out.reserve(16 + total * 3) {
+      Vec.free(out)
+      return false
+    }
+    // Header: "P6\n320 200\n255\n"
+    let header = "P6\n320 200\n255\n"
+    var hi: usize = 0
+    while hi < header.len() {
+      assert(out.push(header.get(hi)))
+      hi = hi + 1
+    }
+    var i: usize = 0
+    while i < total {
+      let px = self.rgb.get(i)
+      assert(out.push(((px >> 16) & 0xFF) as u8))
+      assert(out.push(((px >> 8) & 0xFF) as u8))
+      assert(out.push((px & 0xFF) as u8))
+      i = i + 1
+    }
+    var ok = false
+    with s = &out {
+      ok = write_file(path, s.as_slice())
+    }
+    Vec.free(out)
+    return ok
+  }
+
+  /// Append one 320x200 raw RGB24 frame to an open `File` (for `ffmpeg` video encoding).
+  fn write_rgb24_frame(&self, file: &!File, scratch: &!Vec<u8, SystemAllocator>) uses Fs -> bool {
+    let total: usize = (SCREEN_W as usize) * (SCREEN_H as usize)
+    scratch.clear()
+    if !scratch.reserve(total * 3) {
+      return false
+    }
+    var i: usize = 0
+    while i < total {
+      let px = self.rgb.get(i)
+      assert(scratch.push(((px >> 16) & 0xFF) as u8))
+      assert(scratch.push(((px >> 8) & 0xFF) as u8))
+      assert(scratch.push((px & 0xFF) as u8))
+      i = i + 1
+    }
+    with s = &scratch {
+      return write_all(file, s.as_slice())
+    }
+  }
+
+  fn free(fb: Framebuffer) {
+    match fb {
+      Framebuffer { indexed, rgb } => {
+        Vec.free(indexed)
+        Vec.free(rgb)
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+# Proprietary / external WAD files (do not commit)
+*.wad
+*.WAD
+*.zip
+
+# Third-party reference sources
+third-party/
+
+# Build outputs & temporary captures
+hermit-doom
+hermit-doom-test
+*.ppm
+*.rgb

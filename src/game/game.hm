@@ -1,0 +1,1073 @@
+//! Core 35 Hz DOOM gameplay simulation: player movement, weapons, doors,
+//! lifts, pickups, monster AI, projectiles, barrels, and level progression.
+
+import std.alloc
+import std.vec
+import math.fixed
+import math.trig
+import wad.wad
+import wad.textures
+import level.level
+import render.framebuffer
+import render.renderer
+import platform.platform
+import game.actors
+import game.physics
+
+export {
+  map_name_for,
+  GameLoadResult,
+  GameState,
+  GameState.load,
+  GameState.step,
+  GameState.render,
+  GameState.exited_level,
+  GameState.next_map_num,
+  GameState.player_health,
+  GameState.player_x,
+  GameState.player_y,
+  GameState.tic_count,
+  GameState.free,
+}
+
+const PLAYER_RADIUS: i32 = 1048576     // 16 * FRACUNIT
+const PLAYER_HEIGHT: i32 = 3670016     // 56 * FRACUNIT
+const VIEW_EYE_HEIGHT: i32 = 2686976   // 41 * FRACUNIT
+const DOOR_SPEED: i32 = 131072         // 2 * FRACUNIT per tic
+const LIFT_SPEED: i32 = 262144         // 4 * FRACUNIT per tic
+
+enum SectorActionKind : Free + Eq {
+  DoorOpenWaitClose,
+  DoorStayOpen,
+  PlatformLowerWaitRaise,
+  FloorLower,
+}
+
+struct SectorAction : Free {
+  active: bool,
+  sector: i32,
+  kind: SectorActionKind,
+  phase: i32, // 0 = moving to target, 1 = waiting, 2 = returning
+  target_h: i32,
+  orig_h: i32,
+  wait_tics: i32,
+  speed: i32,
+}
+
+struct Player : Free {
+  x: i32,
+  y: i32,
+  z: i32,
+  vx: i32,
+  vy: i32,
+  angle: u32,
+  view_z: i32,
+  bob_phase: i32,
+  health: i32,
+  armor: i32,
+  weapon: WeaponKind,
+  has_shotgun: bool,
+  has_chaingun: bool,
+  bullets: i32,
+  shells: i32,
+  rockets: i32,
+  cells: i32,
+  weapon_cooldown: i32,
+  flash_tics: i32,
+  key_blue: bool,
+  key_yellow: bool,
+  key_red: bool,
+  damage_count: i32,
+  bonus_count: i32,
+  extra_light: i32,
+  use_held: bool,
+  automap_held: bool,
+}
+
+fn map_name_for(episode: i32, map_num: i32) -> LumpName {
+  if episode == 1 {
+    if map_num == 1 { return lump_name_from_slice("E1M1") }
+    if map_num == 2 { return lump_name_from_slice("E1M2") }
+    if map_num == 3 { return lump_name_from_slice("E1M3") }
+    if map_num == 4 { return lump_name_from_slice("E1M4") }
+    if map_num == 5 { return lump_name_from_slice("E1M5") }
+    if map_num == 6 { return lump_name_from_slice("E1M6") }
+    if map_num == 7 { return lump_name_from_slice("E1M7") }
+    if map_num == 8 { return lump_name_from_slice("E1M8") }
+    if map_num == 9 { return lump_name_from_slice("E1M9") }
+  }
+  return lump_name_from_slice("E1M1")
+}
+
+fn default_player(x: i32, y: i32, z: i32, angle: u32) -> Player {
+  return Player {
+    x: x,
+    y: y,
+    z: z,
+    vx: 0,
+    vy: 0,
+    angle: angle,
+    view_z: z + VIEW_EYE_HEIGHT,
+    bob_phase: 0,
+    health: 100,
+    armor: 0,
+    weapon: WeaponKind.Pistol,
+    has_shotgun: false,
+    has_chaingun: false,
+    bullets: 50,
+    shells: 0,
+    rockets: 0,
+    cells: 0,
+    weapon_cooldown: 0,
+    flash_tics: 0,
+    key_blue: false,
+    key_yellow: false,
+    key_red: false,
+    damage_count: 0,
+    bonus_count: 0,
+    extra_light: 0,
+    use_held: false,
+    automap_held: false,
+  }
+}
+
+enum GameLoadResult {
+  Ok { game: GameState },
+  Err { code: i32 },
+}
+
+/// Complete live DOOM game state for one loaded level.
+struct GameState : Linear {
+  level: Level,
+  actors: Vec<Actor, SystemAllocator>,
+  actions: Vec<SectorAction, SystemAllocator>,
+  render_sprites: Vec<RenderSprite, SystemAllocator>,
+  weapons: WeaponSprites,
+  rng: DoomRng,
+  player: Player,
+  tic: i32,
+  episode: i32,
+  map_num: i32,
+  automap: bool,
+  show_title: bool,
+  exited: bool,
+
+  fn load(wad: &Wad, tex: &Textures, episode: i32, map_num: i32, show_title: bool) -> GameLoadResult {
+    let mname = map_name_for(episode, map_num)
+    match Level.load(wad, tex, mname) {
+      Err { code } => {
+        return GameLoadResult.Err { code: code }
+      }
+      Ok { level } => {
+        var px: i32 = 0
+        var py: i32 = 0
+        var pang: u32 = 0
+        var actors: Vec<Actor, SystemAllocator> = Vec.new(SystemAllocator.new())
+        var i: usize = 0
+        let tn = level.thing_count()
+        while i < tn {
+          let mt = level.thing(i)
+          if mt.kind == 1 {
+            // Player 1 start
+            px = mt.x
+            py = mt.y
+            pang = mt.angle
+          } else {
+            let sec_idx = level.sector_at(mt.x, mt.y)
+            let fz = level.sector(sec_idx as usize).floor_height
+            let actor = spawn_actor_from_thing(wad, tex, mt, fz)
+            if actor.active {
+              assert(actors.push(actor))
+            }
+          }
+          i = i + 1
+        }
+        let psec = level.sector_at(px, py)
+        let pz = level.sector(psec as usize).floor_height
+        let player = default_player(px, py, pz, pang)
+        let actions: Vec<SectorAction, SystemAllocator> = Vec.new(SystemAllocator.new())
+        let render_sprites: Vec<RenderSprite, SystemAllocator> = Vec.new(SystemAllocator.new())
+        let weapons = load_weapon_sprites(wad, tex)
+        return GameLoadResult.Ok {
+          game: GameState {
+            level: level,
+            actors: actors,
+            actions: actions,
+            render_sprites: render_sprites,
+            weapons: weapons,
+            rng: DoomRng.new(0xD0011993),
+            player: player,
+            tic: 0,
+            episode: episode,
+            map_num: map_num,
+            automap: false,
+            show_title: show_title,
+            exited: false,
+          },
+        }
+      }
+    }
+  }
+
+  fn exited_level(&self) -> bool { return self.exited }
+  fn next_map_num(&self) -> i32 {
+    if self.map_num >= 9 { return 1 }
+    return self.map_num + 1
+  }
+  fn player_health(&self) -> i32 { return self.player.health }
+  fn player_x(&self) -> i32 { return self.player.x }
+  fn player_y(&self) -> i32 { return self.player.y }
+  fn tic_count(&self) -> i32 { return self.tic }
+
+  fn damage_player(&!self, amount: i32)
+    requires self.player.health >= 0
+    ensures self.player.health >= 0
+    ensures self.player.health <= old(self.player.health)
+    ensures self.actors.len() == old(self.actors.len())
+  {
+    if self.player.health <= 0 || amount <= 0 {
+      return
+    }
+    var dmg = amount
+    if self.player.armor > 0 {
+      var saved = dmg / 3
+      if saved > self.player.armor {
+        saved = self.player.armor
+      }
+      self.player.armor = self.player.armor - saved
+      dmg = dmg - saved
+    }
+    self.player.health = self.player.health - dmg
+    if self.player.health < 0 {
+      self.player.health = 0
+    }
+    self.player.damage_count = self.player.damage_count + amount
+    if self.player.damage_count > 100 {
+      self.player.damage_count = 100
+    }
+  }
+
+  fn has_action_on_sector(&self, sec: i32) -> bool {
+    var i: usize = 0
+    while i < self.actions.len() {
+      let act = self.actions.get(i)
+      if act.active && act.sector == sec {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  fn start_door(&!self, sec_idx: i32, stay_open: bool) {
+    if sec_idx < 0 || self.has_action_on_sector(sec_idx) {
+      return
+    }
+    let sec = self.level.sector(sec_idx as usize)
+    let top = self.level.lowest_neighbor_ceiling(sec_idx) - fixed_from_int(4)
+    var kind = SectorActionKind.DoorOpenWaitClose
+    if stay_open {
+      kind = SectorActionKind.DoorStayOpen
+    }
+    assert(self.actions.push(SectorAction {
+      active: true,
+      sector: sec_idx,
+      kind: kind,
+      phase: 0,
+      target_h: top,
+      orig_h: sec.floor_height,
+      wait_tics: 150,
+      speed: DOOR_SPEED,
+    }))
+  }
+
+  fn start_lift(&!self, sec_idx: i32) {
+    if sec_idx < 0 || self.has_action_on_sector(sec_idx) {
+      return
+    }
+    let sec = self.level.sector(sec_idx as usize)
+    let low = self.level.lowest_neighbor_floor(sec_idx)
+    assert(self.actions.push(SectorAction {
+      active: true,
+      sector: sec_idx,
+      kind: SectorActionKind.PlatformLowerWaitRaise,
+      phase: 0,
+      target_h: low,
+      orig_h: sec.floor_height,
+      wait_tics: 105,
+      speed: LIFT_SPEED,
+    }))
+  }
+
+  fn start_floor_lower(&!self, sec_idx: i32) {
+    if sec_idx < 0 || self.has_action_on_sector(sec_idx) {
+      return
+    }
+    let sec = self.level.sector(sec_idx as usize)
+    let low = self.level.lowest_neighbor_floor(sec_idx)
+    assert(self.actions.push(SectorAction {
+      active: true,
+      sector: sec_idx,
+      kind: SectorActionKind.FloorLower,
+      phase: 0,
+      target_h: low,
+      orig_h: sec.floor_height,
+      wait_tics: 0,
+      speed: DOOR_SPEED,
+    }))
+  }
+
+  fn trigger_linedef(&!self, ld_idx: i32, is_use: bool) {
+    if ld_idx < 0 {
+      return
+    }
+    let ld = self.level.linedef(ld_idx as usize)
+    let sp = ld.special
+    if sp == 0 {
+      return
+    }
+
+    // Level exit switches / walk-over exits
+    if (is_use && (sp == 11 || sp == 51)) || (!is_use && (sp == 52 || sp == 124)) {
+      self.exited = true
+      return
+    }
+
+    // Direct manual doors (affect back sector)
+    if is_use && (sp == 1 || sp == 31 || sp == 117 || sp == 118) {
+      self.start_door(ld.back_sector, sp == 31 || sp == 118)
+      return
+    }
+    if is_use && (sp == 26 || sp == 32) {
+      if self.player.key_blue {
+        self.start_door(ld.back_sector, sp == 32)
+      }
+      return
+    }
+    if is_use && (sp == 27 || sp == 34) {
+      if self.player.key_yellow {
+        self.start_door(ld.back_sector, sp == 34)
+      }
+      return
+    }
+    if is_use && (sp == 28 || sp == 33) {
+      if self.player.key_red {
+        self.start_door(ld.back_sector, sp == 33)
+      }
+      return
+    }
+
+    // Tagged sector specials (doors, lifts, floor lowers)
+    if ld.tag > 0 {
+      var s: usize = 0
+      let sn = self.level.sector_count()
+      while s < sn {
+        if self.level.sector(s).tag == ld.tag {
+          if sp == 2 || sp == 3 || sp == 4 || sp == 29 || sp == 61 || sp == 63 || sp == 90 || sp == 103 || sp == 105 || sp == 108 || sp == 109 {
+            let stay = sp == 2 || sp == 61 || sp == 103 || sp == 109
+            self.start_door(s as i32, stay)
+          } else if sp == 10 || sp == 62 || sp == 88 || sp == 120 || sp == 123 {
+            self.start_lift(s as i32)
+          } else if sp == 23 || sp == 36 || sp == 37 || sp == 38 || sp == 70 || sp == 71 || sp == 82 || sp == 98 {
+            self.start_floor_lower(s as i32)
+          }
+        }
+        s = s + 1
+      }
+    }
+  }
+
+  fn update_sector_actions(&!self) {
+    var i: usize = 0
+    while i < self.actions.len() {
+      var act = self.actions.get(i)
+      if act.active {
+        var sec = self.level.sector(act.sector as usize)
+        if act.kind == SectorActionKind.DoorOpenWaitClose || act.kind == SectorActionKind.DoorStayOpen {
+          if act.phase == 0 {
+            sec.ceiling_height = sec.ceiling_height + act.speed
+            if sec.ceiling_height >= act.target_h {
+              sec.ceiling_height = act.target_h
+              if act.kind == SectorActionKind.DoorStayOpen {
+                act.active = false
+              } else {
+                act.phase = 1
+              }
+            }
+          } else if act.phase == 1 {
+            act.wait_tics = act.wait_tics - 1
+            if act.wait_tics <= 0 {
+              act.phase = 2
+            }
+          } else {
+            sec.ceiling_height = sec.ceiling_height - act.speed
+            if sec.ceiling_height <= act.orig_h {
+              sec.ceiling_height = act.orig_h
+              act.active = false
+            }
+          }
+        } else if act.kind == SectorActionKind.PlatformLowerWaitRaise {
+          if act.phase == 0 {
+            sec.floor_height = sec.floor_height - act.speed
+            if sec.floor_height <= act.target_h {
+              sec.floor_height = act.target_h
+              act.phase = 1
+            }
+          } else if act.phase == 1 {
+            act.wait_tics = act.wait_tics - 1
+            if act.wait_tics <= 0 {
+              act.phase = 2
+            }
+          } else {
+            sec.floor_height = sec.floor_height + act.speed
+            if sec.floor_height >= act.orig_h {
+              sec.floor_height = act.orig_h
+              act.active = false
+            }
+          }
+        } else if act.kind == SectorActionKind.FloorLower {
+          sec.floor_height = sec.floor_height - act.speed
+          if sec.floor_height <= act.target_h {
+            sec.floor_height = act.target_h
+            act.active = false
+          }
+        }
+        self.level.set_sector(act.sector as usize, sec)
+        self.actions.set(i, act)
+      }
+      i = i + 1
+    }
+  }
+
+  fn damage_actor(&!self, wad: &Wad, tex: &Textures, idx: usize, amount: i32) {
+    var a = self.actors.get(idx)
+    if !a.active || !a.alive || !a.shootable {
+      return
+    }
+    a.health = a.health - amount
+    a.awake = true
+    a.pain_timer = 6
+    if a.health <= 0 {
+      a.alive = false
+      a.solid = false
+      a.shootable = false
+      let ax = a.x
+      let ay = a.y
+      let az = a.z
+      let kind = a.kind
+      if kind == ActorKind.Barrel {
+        a.active = false
+      }
+      self.actors.set(idx, a)
+
+      // Drops & barrel splash damage
+      if kind == ActorKind.Zombieman {
+        assert(self.actors.push(make_drop_item(wad, tex, ActorKind.AmmoClip, ax, ay, az)))
+      } else if kind == ActorKind.ShotgunGuy {
+        assert(self.actors.push(make_drop_item(wad, tex, ActorKind.Shotgun, ax, ay, az)))
+      } else if kind == ActorKind.Barrel {
+        assert(self.actors.push(make_effect_sprite(ActorKind.BulletPuff, ax, ay, az, self.weapons.barrel_exp, 14, true)))
+        self.radius_damage(wad, tex, ax, ay, 128)
+      }
+      return
+    }
+    self.actors.set(idx, a)
+  }
+
+  fn radius_damage(&!self, wad: &Wad, tex: &Textures, ox: i32, oy: i32, max_dmg: i32) {
+    let pdist = approx_dist(self.player.x - ox, self.player.y - oy) >> 16
+    if pdist < max_dmg {
+      self.damage_player(max_dmg - pdist)
+    }
+    var i: usize = 0
+    let n = self.actors.len()
+    while i < n {
+      let a = self.actors.get(i)
+      if a.active && a.alive && a.shootable {
+        let d = approx_dist(a.x - ox, a.y - oy) >> 16
+        if d < max_dmg {
+          self.damage_actor(wad, tex, i, max_dmg - d)
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  fn wake_nearby_monsters(&!self) {
+    var i: usize = 0
+    while i < self.actors.len() {
+      var a = self.actors.get(i)
+      if a.active && a.alive && a.is_monster && !a.awake {
+        let d = approx_dist(a.x - self.player.x, a.y - self.player.y) >> 16
+        if d < 768 {
+          a.awake = true
+          self.actors.set(i, a)
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  fn fire_weapon(&!self, wad: &Wad, tex: &Textures, trig: &TrigTables) {
+    if self.player.weapon_cooldown > 0 {
+      return
+    }
+    let w = self.player.weapon
+    var pellets: i32 = 1
+    var spread_shift: i32 = 18
+    var base_dmg: i32 = 5
+    var max_range: i32 = 2048
+
+    if w == WeaponKind.Fist {
+      self.player.weapon_cooldown = 14
+      pellets = 1
+      spread_shift = 0
+      base_dmg = 8
+      max_range = 64
+    } else if w == WeaponKind.Pistol {
+      if self.player.bullets <= 0 { return }
+      self.player.bullets = self.player.bullets - 1
+      self.player.weapon_cooldown = 12
+      self.player.flash_tics = 4
+      self.player.extra_light = 2
+      pellets = 1
+      spread_shift = 18
+      base_dmg = 5
+    } else if w == WeaponKind.Shotgun {
+      if self.player.shells <= 0 { return }
+      self.player.shells = self.player.shells - 1
+      self.player.weapon_cooldown = 28
+      self.player.flash_tics = 5
+      self.player.extra_light = 3
+      pellets = 7
+      spread_shift = 19
+      base_dmg = 5
+    } else {
+      if self.player.bullets <= 0 { return }
+      self.player.bullets = self.player.bullets - 1
+      self.player.weapon_cooldown = 4
+      self.player.flash_tics = 3
+      self.player.extra_light = 2
+      pellets = 1
+      spread_shift = 18
+      base_dmg = 5
+    }
+
+    if w != WeaponKind.Fist {
+      self.wake_nearby_monsters()
+    }
+
+    var p: i32 = 0
+    while p < pellets {
+      var shot_ang = self.player.angle
+      if spread_shift > 0 {
+        let delta = self.rng.sub_random() << spread_shift
+        shot_ang = shot_ang + (delta as u32)
+      }
+      let dx = trig.cos(shot_ang)
+      let dy = trig.sin(shot_ang)
+      let hit = cast_hitscan(self.level, self.actors, self.player.x, self.player.y, self.player.z + fixed_from_int(32), dx, dy, max_range)
+      if hit.hit_actor >= 0 {
+        let dmg = base_dmg * ((self.rng.next_u8() % 3) + 1)
+        self.damage_actor(wad, tex, hit.hit_actor as usize, dmg)
+        assert(self.actors.push(make_effect_sprite(ActorKind.Blood, hit.x, hit.y, hit.z, self.weapons.blood_lump, 8, false)))
+      } else if hit.hit_wall && w != WeaponKind.Fist {
+        assert(self.actors.push(make_effect_sprite(ActorKind.BulletPuff, hit.x, hit.y, self.player.z + fixed_from_int(32), self.weapons.puff_lump, 8, true)))
+      }
+      p = p + 1
+    }
+  }
+
+  fn check_pickups(&!self) {
+    var i: usize = 0
+    while i < self.actors.len() {
+      var a = self.actors.get(i)
+      if a.active && a.pickup {
+        let d = approx_dist(a.x - self.player.x, a.y - self.player.y)
+        if d < PLAYER_RADIUS + a.radius {
+          var consumed = false
+          if a.kind == ActorKind.Medikit && self.player.health < 100 {
+            self.player.health = fixed_min(100, self.player.health + 25)
+            consumed = true
+          } else if a.kind == ActorKind.Stimpack && self.player.health < 100 {
+            self.player.health = fixed_min(100, self.player.health + 10)
+            consumed = true
+          } else if a.kind == ActorKind.HealthBonus {
+            self.player.health = fixed_min(200, self.player.health + 1)
+            consumed = true
+          } else if a.kind == ActorKind.ArmorBonus {
+            self.player.armor = fixed_min(200, self.player.armor + 1)
+            consumed = true
+          } else if a.kind == ActorKind.GreenArmor && self.player.armor < 100 {
+            self.player.armor = 100
+            consumed = true
+          } else if a.kind == ActorKind.BlueArmor && self.player.armor < 200 {
+            self.player.armor = 200
+            consumed = true
+          } else if a.kind == ActorKind.AmmoClip && self.player.bullets < 200 {
+            self.player.bullets = fixed_min(200, self.player.bullets + 10)
+            consumed = true
+          } else if a.kind == ActorKind.AmmoBox && self.player.bullets < 200 {
+            self.player.bullets = fixed_min(200, self.player.bullets + 50)
+            consumed = true
+          } else if a.kind == ActorKind.Shells && self.player.shells < 50 {
+            self.player.shells = fixed_min(50, self.player.shells + 4)
+            consumed = true
+          } else if a.kind == ActorKind.ShellBox && self.player.shells < 50 {
+            self.player.shells = fixed_min(50, self.player.shells + 20)
+            consumed = true
+          } else if a.kind == ActorKind.Shotgun {
+            if !self.player.has_shotgun || self.player.shells < 50 {
+              self.player.has_shotgun = true
+              self.player.weapon = WeaponKind.Shotgun
+              self.player.shells = fixed_min(50, self.player.shells + 8)
+              consumed = true
+            }
+          } else if a.kind == ActorKind.Chaingun {
+            if !self.player.has_chaingun || self.player.bullets < 200 {
+              self.player.has_chaingun = true
+              self.player.weapon = WeaponKind.Chaingun
+              self.player.bullets = fixed_min(200, self.player.bullets + 20)
+              consumed = true
+            }
+          } else if a.kind == ActorKind.BlueKey {
+            self.player.key_blue = true
+            consumed = true
+          } else if a.kind == ActorKind.YellowKey {
+            self.player.key_yellow = true
+            consumed = true
+          } else if a.kind == ActorKind.RedKey {
+            self.player.key_red = true
+            consumed = true
+          }
+          if consumed {
+            a.active = false
+            self.actors.set(i, a)
+            self.player.bonus_count = self.player.bonus_count + 12
+            if self.player.bonus_count > 40 {
+              self.player.bonus_count = 40
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  fn update_actors(&!self, trig: &TrigTables)
+    requires self.player.health >= 0
+  {
+    var i: usize = 0
+    let n = self.actors.len()
+    while i < n
+      invariant i <= n
+      invariant n <= self.actors.len()
+      invariant self.player.health >= 0
+    {
+      var a = self.actors.get(i)
+      if !a.active {
+        i = i + 1
+        continue
+      }
+
+      // Timed temporary effects (puffs, blood, explosions)
+      if a.life_tics > 0 && !a.is_projectile {
+        a.life_tics = a.life_tics - 1
+        if a.life_tics <= 0 {
+          a.active = false
+        }
+        self.actors.set(i, a)
+        i = i + 1
+        continue
+      }
+
+      // Projectiles (Imp fireballs)
+      if a.is_projectile {
+        a.life_tics = a.life_tics - 1
+        let nx = a.x + a.vx
+        let ny = a.y + a.vy
+        let nz = a.z + a.vz
+        let pdist = approx_dist(nx - self.player.x, ny - self.player.y)
+        if pdist < PLAYER_RADIUS + a.radius {
+          let dmg = 3 * ((self.rng.next_u8() % 8) + 1)
+          self.damage_player(dmg)
+          a.active = false
+        } else {
+          let mv = try_move_circle(self.level, a.x, a.y, nx, ny, a.radius, a.height, a.z, false)
+          if mv.blocked || a.life_tics <= 0 {
+            a.active = false
+          } else {
+            a.x = nx
+            a.y = ny
+            a.z = nz
+          }
+        }
+        self.actors.set(i, a)
+        i = i + 1
+        continue
+      }
+
+      // Monster AI
+      if a.alive && a.is_monster && self.player.health > 0 {
+        if a.pain_timer > 0 {
+          a.pain_timer = a.pain_timer - 1
+        }
+        let dx = self.player.x - a.x
+        let dy = self.player.y - a.y
+        let dist = approx_dist(dx, dy)
+        let eye_z = a.z + ((a.height * 3) >> 2)
+        let can_see = dist < fixed_from_int(1024)
+          && has_line_of_sight(self.level, a.x, a.y, eye_z, self.player.x, self.player.y, self.player.z, self.player.z + PLAYER_HEIGHT)
+        let ang_to_player = trig.point_to_angle(dx, dy)
+        let was_awake = a.awake
+        if !a.awake && can_see {
+          // Sleeping monsters only spot players in front of them (180-deg FOV) or right next to them.
+          let diff = ang_to_player - a.angle
+          if diff < ANG90 || diff > ANG270 || dist < fixed_from_int(64) {
+            a.awake = true
+            a.attack_timer = 18
+          }
+        }
+        if was_awake && a.awake && a.pain_timer == 0 {
+          a.angle = ang_to_player
+          if a.attack_timer > 0 {
+            a.attack_timer = a.attack_timer - 1
+          }
+
+          // Move toward player if not right on top of them
+          if dist > a.radius + PLAYER_RADIUS + fixed_from_int(16) {
+            var spd: i32 = fixed_from_int(3)
+            if a.kind == ActorKind.Demon {
+              spd = fixed_from_int(5)
+            }
+            let mx = fixed_mul(trig.cos(ang_to_player), spd)
+            let my = fixed_mul(trig.sin(ang_to_player), spd)
+            let mv = slide_move_circle(self.level, a.x, a.y, mx, my, a.radius, a.height, a.z, true)
+            if !mv.blocked {
+              a.x = mv.x
+              a.y = mv.y
+              a.z = mv.floor_z
+            }
+          }
+
+          // Attack when ready and visible
+          if can_see && a.attack_timer == 0 {
+            if a.kind == ActorKind.Demon {
+              if dist < fixed_from_int(68) {
+                let dmg = 4 * ((self.rng.next_u8() % 10) + 1)
+                self.damage_player(dmg)
+                a.attack_timer = 26
+              }
+            } else if a.kind == ActorKind.Imp {
+              if dist < fixed_from_int(64) {
+                let dmg = 3 * ((self.rng.next_u8() % 8) + 1)
+                self.damage_player(dmg)
+                a.attack_timer = 35
+              } else {
+                let fspd = fixed_from_int(10)
+                let fvx = fixed_mul(trig.cos(ang_to_player), fspd)
+                let fvy = fixed_mul(trig.sin(ang_to_player), fspd)
+                let fvz = ((self.player.z + fixed_from_int(32)) - (a.z + fixed_from_int(32))) / fixed_max(1, (dist >> 16) / 10)
+                if self.actors.len() < 4096 {
+                  let pushed = self.actors.push(make_fireball(a.x, a.y, a.z + fixed_from_int(32), fvx, fvy, fvz, self.weapons.fireball_lump))
+                  if pushed {}
+                }
+                a.attack_timer = 55
+              }
+            } else {
+              // Zombieman / ShotgunGuy hitscan attack
+              if (self.rng.next_u8() & 3) != 0 {
+                let dmg = 3 * ((self.rng.next_u8() % 5) + 1)
+                self.damage_player(dmg)
+              }
+              a.attack_timer = 45
+            }
+          }
+        }
+        self.actors.set(i, a)
+      }
+      i = i + 1
+    }
+  }
+
+  /// Advance the entire simulation by one 1/35th-second tic.
+  fn step(&!self, wad: &Wad, tex: &Textures, trig: &TrigTables, input: InputState) {
+    self.tic = self.tic + 1
+
+    if self.show_title {
+      if input.any_key || input.fire || input.use_pressed {
+        self.show_title = false
+      }
+      return
+    }
+
+    // Automap toggle on rising edge
+    if input.automap_toggle && !self.player.automap_held {
+      self.automap = !self.automap
+    }
+    self.player.automap_held = input.automap_toggle
+
+    // Timers decay
+    if self.player.weapon_cooldown > 0 { self.player.weapon_cooldown = self.player.weapon_cooldown - 1 }
+    if self.player.flash_tics > 0 { self.player.flash_tics = self.player.flash_tics - 1 }
+    if self.player.extra_light > 0 { self.player.extra_light = self.player.extra_light - 1 }
+    if self.player.damage_count > 0 { self.player.damage_count = self.player.damage_count - 2 }
+    if self.player.damage_count < 0 { self.player.damage_count = 0 }
+    if self.player.bonus_count > 0 { self.player.bonus_count = self.player.bonus_count - 1 }
+
+    // Sector animations always tick
+    self.update_sector_actions()
+
+    if self.player.health <= 0 {
+      // Sink camera to floor on death; press Use to respawn!
+      let min_z = self.player.z + fixed_from_int(8)
+      if self.player.view_z > min_z {
+        self.player.view_z = self.player.view_z - fixed_from_int(2)
+      }
+      if input.use_pressed && !self.player.use_held {
+        self.player.health = 100
+        self.player.armor = 0
+        self.player.bullets = 50
+        self.player.weapon = WeaponKind.Pistol
+        self.player.view_z = self.player.z + VIEW_EYE_HEIGHT
+      }
+      self.player.use_held = input.use_pressed
+      return
+    }
+
+    // Weapon switching
+    if input.weapon_select == 1 {
+      self.player.weapon = WeaponKind.Fist
+    } else if input.weapon_select == 2 {
+      self.player.weapon = WeaponKind.Pistol
+    } else if input.weapon_select == 3 && self.player.has_shotgun {
+      self.player.weapon = WeaponKind.Shotgun
+    } else if input.weapon_select == 4 && self.player.has_chaingun {
+      self.player.weapon = WeaponKind.Chaingun
+    }
+
+    // Turning
+    var turn_speed: u32 = 0x02800000
+    if input.run {
+      turn_speed = 0x03800000
+    }
+    if input.turn_left {
+      self.player.angle = self.player.angle + turn_speed
+    }
+    if input.turn_right {
+      self.player.angle = self.player.angle - turn_speed
+    }
+
+    // Acceleration & friction
+    var move_speed = fixed_from_int(4)
+    if input.run {
+      move_speed = fixed_from_int(7)
+    }
+    let fwd_x = trig.cos(self.player.angle)
+    let fwd_y = trig.sin(self.player.angle)
+    let right_x = fwd_y
+    let right_y = 0 - fwd_x
+
+    var ax: i32 = 0
+    var ay: i32 = 0
+    if input.forward {
+      ax = ax + fixed_mul(fwd_x, move_speed)
+      ay = ay + fixed_mul(fwd_y, move_speed)
+    }
+    if input.backward {
+      ax = ax - fixed_mul(fwd_x, move_speed)
+      ay = ay - fixed_mul(fwd_y, move_speed)
+    }
+    if input.strafe_right {
+      ax = ax + fixed_mul(right_x, move_speed)
+      ay = ay + fixed_mul(right_y, move_speed)
+    }
+    if input.strafe_left {
+      ax = ax - fixed_mul(right_x, move_speed)
+      ay = ay - fixed_mul(right_y, move_speed)
+    }
+
+    // Apply DOOM-like momentum + friction (0.85)
+    self.player.vx = fixed_mul(self.player.vx, 55705) + ax
+    self.player.vy = fixed_mul(self.player.vy, 55705) + ay
+    if fixed_abs(self.player.vx) < 4096 { self.player.vx = 0 }
+    if fixed_abs(self.player.vy) < 4096 { self.player.vy = 0 }
+
+    let mv = slide_move_circle(
+      self.level,
+      self.player.x,
+      self.player.y,
+      self.player.vx,
+      self.player.vy,
+      PLAYER_RADIUS,
+      PLAYER_HEIGHT,
+      self.player.z,
+      false
+    )
+    if !mv.blocked {
+      self.player.x = mv.x
+      self.player.y = mv.y
+      self.player.z = mv.floor_z
+      if mv.crossed_line >= 0 {
+        self.trigger_linedef(mv.crossed_line, false)
+      }
+    } else {
+      self.player.vx = 0
+      self.player.vy = 0
+    }
+
+    // Smooth eye height tracking + walking view bob
+    let speed_mag = approx_dist(self.player.vx, self.player.vy)
+    var bob_off: i32 = 0
+    if speed_mag > fixed_from_int(1) {
+      self.player.bob_phase = (self.player.bob_phase + 220) & 8191
+      bob_off = fixed_mul(trig.fine_sin(self.player.bob_phase as usize), fixed_from_int(4))
+    }
+    let target_vz = self.player.z + VIEW_EYE_HEIGHT + bob_off
+    self.player.view_z = self.player.view_z + ((target_vz - self.player.view_z) >> 2)
+
+    // Nukage/lava floor hazard damage (DOOM sector specials 5, 7, 16)
+    let cur_sec = self.level.sector(self.level.sector_at(self.player.x, self.player.y) as usize)
+    if (cur_sec.special == 5 || cur_sec.special == 7 || cur_sec.special == 16) && (self.tic % 32) == 0 {
+      self.damage_player(5)
+    }
+
+    // Use button (open doors / flip switches)
+    if input.use_pressed && !self.player.use_held {
+      let usable = find_usable_linedef(self.level, self.player.x, self.player.y, fwd_x, fwd_y, 72)
+      if usable >= 0 {
+        self.trigger_linedef(usable, true)
+      }
+    }
+    self.player.use_held = input.use_pressed
+
+    // Firing
+    if input.fire {
+      self.fire_weapon(wad, tex, trig)
+    }
+
+    // Pickups & Monsters
+    self.check_pickups()
+    self.update_actors(trig)
+  }
+
+  /// Render the current game state into `fb`.
+  fn render(
+    &!self,
+    wad: &Wad,
+    tex: &Textures,
+    trig: &TrigTables,
+    renderer: &!Renderer,
+    fb: &!Framebuffer
+  ) {
+    self.render_sprites.clear()
+    var i: usize = 0
+    while i < self.actors.len() {
+      let a = self.actors.get(i)
+      if a.active {
+        let lump = actor_sprite_lump(a, self.tic)
+        if lump >= 0 {
+          let sec_idx = self.level.sector_at(a.x, a.y)
+          let light = self.level.sector(sec_idx as usize).light_level
+          assert(self.render_sprites.push(RenderSprite {
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            lump_idx: lump,
+            fullbright: a.fullbright,
+            light_level: light,
+          }))
+        }
+      }
+      i = i + 1
+    }
+
+    // Select active palette (red pain flash or gold pickup tint)
+    var pal: usize = 0
+    if self.player.damage_count > 0 {
+      var p = (self.player.damage_count + 7) >> 3
+      if p > 8 { p = 8 }
+      if p < 1 { p = 1 }
+      pal = p as usize
+    } else if self.player.bonus_count > 0 {
+      var p = (self.player.bonus_count + 7) >> 3
+      if p > 4 { p = 4 }
+      pal = (8 + p) as usize
+    }
+
+    let cam = CameraView {
+      x: self.player.x,
+      y: self.player.y,
+      z: self.player.view_z,
+      angle: self.player.angle,
+      extra_light: self.player.extra_light,
+      tic: self.tic,
+      palette: pal,
+      automap: self.automap,
+      show_title: self.show_title,
+    }
+
+    // Pick first-person weapon sprite & flash
+    var wlump = self.weapons.pistol_idle
+    var flump: i32 = -1
+    var cur_ammo = self.player.bullets
+    if self.player.weapon == WeaponKind.Fist {
+      cur_ammo = 0
+      if self.player.weapon_cooldown > 6 { wlump = self.weapons.fist_atk } else { wlump = self.weapons.fist_idle }
+    } else if self.player.weapon == WeaponKind.Pistol {
+      cur_ammo = self.player.bullets
+      if self.player.weapon_cooldown > 6 { wlump = self.weapons.pistol_atk } else { wlump = self.weapons.pistol_idle }
+      if self.player.flash_tics > 0 { flump = self.weapons.pistol_flash }
+    } else if self.player.weapon == WeaponKind.Shotgun {
+      cur_ammo = self.player.shells
+      if self.player.weapon_cooldown > 16 { wlump = self.weapons.shotgun_atk } else { wlump = self.weapons.shotgun_idle }
+      if self.player.flash_tics > 0 { flump = self.weapons.shotgun_flash }
+    } else {
+      cur_ammo = self.player.bullets
+      if self.player.weapon_cooldown > 1 { wlump = self.weapons.chaingun_atk } else { wlump = self.weapons.chaingun_idle }
+      if self.player.flash_tics > 0 { flump = self.weapons.chaingun_flash }
+    }
+
+    let bob_x = (fixed_mul(trig.fine_cos(self.player.bob_phase as usize), fixed_from_int(6))) >> 16
+    var bob_y = (fixed_abs(fixed_mul(trig.fine_sin(self.player.bob_phase as usize), fixed_from_int(5)))) >> 16
+    if self.player.weapon_cooldown > 0 {
+      bob_y = bob_y + 4
+    }
+    let psec = self.level.sector(self.level.sector_at(self.player.x, self.player.y) as usize)
+
+    let hud = HudState {
+      health: self.player.health,
+      armor: self.player.armor,
+      ammo: cur_ammo,
+      bullets: self.player.bullets,
+      shells: self.player.shells,
+      rockets: self.player.rockets,
+      cells: self.player.cells,
+      weapon_lump: wlump,
+      flash_lump: flump,
+      weapon_bob_x: bob_x,
+      weapon_bob_y: bob_y,
+      sector_light: psec.light_level,
+      key_blue: self.player.key_blue,
+      key_yellow: self.player.key_yellow,
+      key_red: self.player.key_red,
+      has_shotgun: self.player.has_shotgun,
+      has_chaingun: self.player.has_chaingun,
+    }
+
+    with sp = &self.render_sprites {
+      renderer.render_frame(fb, wad, tex, self.level, trig, cam, sp.as_slice(), hud)
+    }
+  }
+
+  fn free(g: GameState) {
+    match g {
+      GameState { level, actors, actions, render_sprites, .. } => {
+        Level.free(level)
+        Vec.free(actors)
+        Vec.free(actions)
+        Vec.free(render_sprites)
+      }
+    }
+  }
+}

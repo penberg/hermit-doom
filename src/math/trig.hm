@@ -1,0 +1,294 @@
+//! Binary Angle Measurement (BAM), trigonometric lookup tables, and DOOM PRNG.
+
+import std.alloc
+import std.vec
+import math.fixed
+
+export {
+  ANG45,
+  ANG90,
+  ANG180,
+  ANG270,
+  FINEANGLES,
+  FINEMASK,
+  ANGLETOFINESHIFT,
+  SLOPERANGE,
+  TrigTables,
+  TrigTables.new,
+  TrigTables.sin,
+  TrigTables.cos,
+  TrigTables.fine_sin,
+  TrigTables.fine_cos,
+  TrigTables.fine_tan,
+  TrigTables.point_to_angle,
+  TrigTables.free,
+  DoomRng,
+  DoomRng.new,
+  DoomRng.next_u8,
+  DoomRng.sub_random,
+}
+
+const ANG45: u32 = 0x20000000
+const ANG90: u32 = 0x40000000
+const ANG180: u32 = 0x80000000
+const ANG270: u32 = 0xC0000000
+
+const FINEANGLES: usize = 8192
+const FINEMASK: u32 = 8191
+const ANGLETOFINESHIFT: u32 = 19
+const SLOPERANGE: usize = 2048
+
+// High-precision Q30 constants for pure-integer trig table generation.
+// pi / 2 * 2^30 = 1686629713
+const Q30_ONE: i64 = 1073741824
+const Q30_HALF_PI: i64 = 1686629713
+
+fn q30_mul(a: i64, b: i64) -> i64 {
+  // Split into 15-bit halves? No: |a|, |b| <= 2 * 2^30 < 2^31, so a * b < 2^62 fits in i64!
+  return (a * b) >> 30
+}
+
+// sin(x) for x in [0, pi/4] in Q30 fixed-point: x - x^3/6 + x^5/120 - x^7/5040.
+fn sin_q30_octant(x: i64) -> i64 {
+  let x2 = q30_mul(x, x)
+  let x3 = q30_mul(x2, x)
+  let x5 = q30_mul(x3, x2)
+  let x7 = q30_mul(x5, x2)
+  return x - (x3 / 6) + (x5 / 120) - (x7 / 5040)
+}
+
+// cos(x) for x in [0, pi/4] in Q30 fixed-point: 1 - x^2/2 + x^4/24 - x^6/720.
+fn cos_q30_octant(x: i64) -> i64 {
+  let x2 = q30_mul(x, x)
+  let x4 = q30_mul(x2, x2)
+  let x6 = q30_mul(x4, x2)
+  return Q30_ONE - (x2 / 2) + (x4 / 24) - (x6 / 720)
+}
+
+// Compute sin(i * 2*pi / 8192) as 16.16 fixed-point for i in 0..=2048 (first quadrant).
+// Uses half-step (i + 0.5) matching DOOM's `finesine` / `finetangent` convention.
+fn compute_q1_sin_fixed(idx: usize) -> i32 {
+  if idx == 0 {
+    return 0
+  }
+  if idx == 2048 {
+    return FRACUNIT
+  }
+  // angle in [0, pi/2]: x = (idx * Q30_HALF_PI) / 2048
+  if idx <= 1024 {
+    let x: i64 = ((idx as i64) * Q30_HALF_PI) / 2048
+    let s = sin_q30_octant(x)
+    return ((s + 8192) >> 14) as i32
+  }
+  let comp: i64 = 2048 - (idx as i64)
+  let x: i64 = (comp * Q30_HALF_PI) / 2048
+  let c = cos_q30_octant(x)
+  return ((c + 8192) >> 14) as i32
+}
+
+// Compute atan(slope / 2048) as BAM u32 for slope in 0..=2048 (result in 0..=ANG45).
+fn compute_tantoangle(slope: usize) -> u32 {
+  if slope == 0 {
+    return 0
+  }
+  if slope == 2048 {
+    return ANG45
+  }
+  // Binary search in [0, ANG45] using Q30 tan(x) = sin(x)/cos(x) vs slope/2048.
+  var lo: u64 = 0
+  var hi: u64 = ANG45 as u64
+  var iter: i32 = 0
+  while iter < 30 {
+    let mid: u64 = (lo + hi) >> 1
+    // Convert BAM mid in [0, ANG45] to Q30 radians in [0, pi/4]:
+    // mid / ANG90 * (pi/2)
+    let x: i64 = (((mid as i64) * Q30_HALF_PI) / (ANG90 as i64))
+    let s = sin_q30_octant(x)
+    let c = cos_q30_octant(x)
+    // Compare s / c vs slope / 2048 => s * 2048 vs c * slope
+    if s * 2048 < c * (slope as i64) {
+      lo = mid
+    } else {
+      hi = mid
+    }
+    iter = iter + 1
+  }
+  return lo as u32
+}
+
+fn slope_div(num: u32, den: u32) -> usize {
+  if den < 512 {
+    return SLOPERANGE
+  }
+  let ans: u32 = (num << 3) / (den >> 8)
+  if (ans as usize) > SLOPERANGE {
+    return SLOPERANGE
+  }
+  return ans as usize
+}
+
+/// Precomputed trigonometric tables matching DOOM's `tables.c`.
+struct TrigTables : Linear {
+  finesine: Vec<i32, SystemAllocator>,
+  finetangent: Vec<i32, SystemAllocator>,
+  tantoangle: Vec<u32, SystemAllocator>,
+
+  fn new() -> TrigTables {
+    var fs: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(fs.resize(FINEANGLES + 2048, 0))
+
+    // Fill 0..8192 by quadrant symmetry, then copy 0..2048 to 8192..10240 for cosine.
+    var i: usize = 0
+    while i < FINEANGLES {
+      var val: i32 = 0
+      if i <= 2048 {
+        val = compute_q1_sin_fixed(i)
+      } else if i <= 4096 {
+        val = compute_q1_sin_fixed(4096 - i)
+      } else if i <= 6144 {
+        val = 0 - compute_q1_sin_fixed(i - 4096)
+      } else {
+        val = 0 - compute_q1_sin_fixed(8192 - i)
+      }
+      fs.set(i, val)
+      i = i + 1
+    }
+    var j: usize = 0
+    while j < 2048 {
+      fs.set(FINEANGLES + j, fs.get(j))
+      j = j + 1
+    }
+
+    // finetangent[0..4096]: tan((k - 2048 + 0.5) * pi / 4096) for angles in (-pi/2, +pi/2).
+    var ft: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(ft.resize(4096, 0))
+    var k: usize = 0
+    while k < 4096 {
+      // Shift by -pi/2: fine angle = (k + 6144) & 8191
+      let fa: usize = (k + 6144) & 8191
+      let s = fs.get(fa)
+      let c = fs.get(fa + 2048)
+      if c == 0 {
+        if k < 2048 {
+          ft.set(k, FIXED_MIN)
+        } else {
+          ft.set(k, FIXED_MAX)
+        }
+      } else {
+        ft.set(k, fixed_div(s, c))
+      }
+      k = k + 1
+    }
+
+    // tantoangle[0..=2048]
+    var ta: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    assert(ta.resize(SLOPERANGE + 1, 0))
+    var s_idx: usize = 0
+    while s_idx <= SLOPERANGE {
+      ta.set(s_idx, compute_tantoangle(s_idx))
+      s_idx = s_idx + 1
+    }
+
+    return TrigTables {
+      finesine: fs,
+      finetangent: ft,
+      tantoangle: ta,
+    }
+  }
+
+  fn sin(&self, angle: u32) -> i32 {
+    let idx: usize = ((angle >> ANGLETOFINESHIFT) & FINEMASK) as usize
+    return self.finesine.get(idx)
+  }
+
+  fn cos(&self, angle: u32) -> i32 {
+    let idx: usize = ((angle >> ANGLETOFINESHIFT) & FINEMASK) as usize
+    return self.finesine.get(idx + 2048)
+  }
+
+  fn fine_sin(&self, fine: usize) -> i32 {
+    return self.finesine.get(fine & 8191)
+  }
+
+  fn fine_cos(&self, fine: usize) -> i32 {
+    return self.finesine.get((fine & 8191) + 2048)
+  }
+
+  fn fine_tan(&self, idx: usize) -> i32 {
+    return self.finetangent.get(idx & 4095)
+  }
+
+  /// Exact DOOM `R_PointToAngle2(0, 0, dx, dy)` returning a BAM `u32`.
+  fn point_to_angle(&self, dx: i32, dy: i32) -> u32 {
+    if dx == 0 && dy == 0 {
+      return 0
+    }
+    if dx >= 0 {
+      if dy >= 0 {
+        if dx > dy {
+          return self.tantoangle.get(slope_div(dy as u32, dx as u32))
+        }
+        return (ANG90 - 1) - self.tantoangle.get(slope_div(dx as u32, dy as u32))
+      } else {
+        let ady: u32 = fixed_abs(dy) as u32
+        if dx > (ady as i32) {
+          return 0 - self.tantoangle.get(slope_div(ady, dx as u32))
+        }
+        return ANG270 + self.tantoangle.get(slope_div(dx as u32, ady))
+      }
+    } else {
+      let adx: u32 = fixed_abs(dx) as u32
+      if dy >= 0 {
+        if (adx as i32) > dy {
+          return (ANG180 - 1) - self.tantoangle.get(slope_div(dy as u32, adx))
+        }
+        return ANG90 + self.tantoangle.get(slope_div(adx, dy as u32))
+      } else {
+        let ady: u32 = fixed_abs(dy) as u32
+        if adx > ady {
+          return ANG180 + self.tantoangle.get(slope_div(ady, adx))
+        }
+        return (ANG270 - 1) - self.tantoangle.get(slope_div(adx, ady))
+      }
+    }
+  }
+
+  fn free(t: TrigTables) {
+    match t {
+      TrigTables { finesine, finetangent, tantoangle } => {
+        Vec.free(finesine)
+        Vec.free(finetangent)
+        Vec.free(tantoangle)
+      }
+    }
+  }
+}
+
+/// Deterministic xorshift32 PRNG for combat and monster AI.
+struct DoomRng {
+  state: u32,
+
+  fn new(seed: u32) -> DoomRng {
+    var s = seed
+    if s == 0 {
+      s = 0x1D50F7A1
+    }
+    return DoomRng { state: s }
+  }
+
+  fn next_u8(&!self) -> i32 {
+    var x = self.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    self.state = x
+    return ((x >> 16) & 0xFF) as i32
+  }
+
+  /// Centered random delta in `[-255, 255]`, matching DOOM's `P_Random() - P_Random()`.
+  fn sub_random(&!self) -> i32 {
+    let a = self.next_u8()
+    let b = self.next_u8()
+    return a - b
+  }
+}

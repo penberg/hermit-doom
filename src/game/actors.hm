@@ -1,0 +1,397 @@
+//! DOOM actor definitions, weapons, sprite cache, and map thing spawning.
+
+import math.fixed
+import wad.wad
+import wad.textures
+import level.level
+
+export {
+  WeaponKind,
+  ActorKind,
+  Actor,
+  WeaponSprites,
+  load_weapon_sprites,
+  spawn_actor_from_thing,
+  make_fireball,
+  make_effect_sprite,
+  make_drop_item,
+  actor_sprite_lump,
+}
+
+enum WeaponKind : Free + Eq {
+  Fist,
+  Pistol,
+  Shotgun,
+  Chaingun,
+}
+
+enum ActorKind : Free + Eq {
+  Zombieman,
+  ShotgunGuy,
+  Imp,
+  Demon,
+  Barrel,
+  Fireball,
+  BulletPuff,
+  Blood,
+  Medikit,
+  Stimpack,
+  HealthBonus,
+  ArmorBonus,
+  GreenArmor,
+  BlueArmor,
+  AmmoClip,
+  AmmoBox,
+  Shells,
+  ShellBox,
+  Shotgun,
+  Chaingun,
+  BlueKey,
+  YellowKey,
+  RedKey,
+  Decoration,
+}
+
+struct Actor : Free {
+  active: bool,
+  alive: bool,
+  kind: ActorKind,
+  x: i32,
+  y: i32,
+  z: i32,
+  vx: i32,
+  vy: i32,
+  vz: i32,
+  angle: u32,
+  radius: i32,
+  height: i32,
+  health: i32,
+  solid: bool,
+  shootable: bool,
+  pickup: bool,
+  is_monster: bool,
+  is_projectile: bool,
+  fullbright: bool,
+  awake: bool,
+  anim_timer: i32,
+  attack_timer: i32,
+  pain_timer: i32,
+  life_tics: i32,
+  lump_idle: i32,
+  lump_walk: i32,
+  lump_atk: i32,
+  lump_dead: i32,
+}
+
+/// Pre-resolved WAD lump indices for all first-person weapon sprites and flashes.
+struct WeaponSprites : Free {
+  fist_idle: i32,
+  fist_atk: i32,
+  pistol_idle: i32,
+  pistol_atk: i32,
+  pistol_flash: i32,
+  shotgun_idle: i32,
+  shotgun_atk: i32,
+  shotgun_flash: i32,
+  chaingun_idle: i32,
+  chaingun_atk: i32,
+  chaingun_flash: i32,
+  fireball_lump: i32,
+  puff_lump: i32,
+  blood_lump: i32,
+  barrel_exp: i32,
+}
+
+fn load_weapon_sprites(wad: &Wad, tex: &Textures) -> WeaponSprites {
+  return WeaponSprites {
+    fist_idle: tex.find_sprite_lump(wad, 'P', 'U', 'N', 'G', 'A', '0'),
+    fist_atk: tex.find_sprite_lump(wad, 'P', 'U', 'N', 'G', 'C', '0'),
+    pistol_idle: tex.find_sprite_lump(wad, 'P', 'I', 'S', 'G', 'A', '0'),
+    pistol_atk: tex.find_sprite_lump(wad, 'P', 'I', 'S', 'G', 'B', '0'),
+    pistol_flash: tex.find_sprite_lump(wad, 'P', 'I', 'S', 'F', 'A', '0'),
+    shotgun_idle: tex.find_sprite_lump(wad, 'S', 'H', 'T', 'G', 'A', '0'),
+    shotgun_atk: tex.find_sprite_lump(wad, 'S', 'H', 'T', 'G', 'B', '0'),
+    shotgun_flash: tex.find_sprite_lump(wad, 'S', 'H', 'T', 'F', 'A', '0'),
+    chaingun_idle: tex.find_sprite_lump(wad, 'C', 'H', 'G', 'G', 'A', '0'),
+    chaingun_atk: tex.find_sprite_lump(wad, 'C', 'H', 'G', 'G', 'B', '0'),
+    chaingun_flash: tex.find_sprite_lump(wad, 'C', 'H', 'G', 'F', 'A', '0'),
+    fireball_lump: tex.find_sprite_lump(wad, 'B', 'A', 'L', '1', 'A', '0'),
+    puff_lump: tex.find_sprite_lump(wad, 'P', 'U', 'F', 'F', 'A', '0'),
+    blood_lump: tex.find_sprite_lump(wad, 'B', 'L', 'U', 'D', 'A', '0'),
+    barrel_exp: tex.find_sprite_lump(wad, 'B', 'E', 'X', 'P', 'C', '0'),
+  }
+}
+
+fn empty_actor() -> Actor {
+  return Actor {
+    active: false,
+    alive: false,
+    kind: ActorKind.Decoration,
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    angle: 0,
+    radius: fixed_from_int(16),
+    height: fixed_from_int(32),
+    health: 0,
+    solid: false,
+    shootable: false,
+    pickup: false,
+    is_monster: false,
+    is_projectile: false,
+    fullbright: false,
+    awake: false,
+    anim_timer: 0,
+    attack_timer: 0,
+    pain_timer: 0,
+    life_tics: 0,
+    lump_idle: -1,
+    lump_walk: -1,
+    lump_atk: -1,
+    lump_dead: -1,
+  }
+}
+
+fn make_monster(
+  wad: &Wad,
+  tex: &Textures,
+  kind: ActorKind,
+  mt: MapThing,
+  floor_z: i32,
+  hp: i32,
+  rad: i32,
+  h: i32,
+  b0: u8,
+  b1: u8,
+  b2: u8,
+  b3: u8,
+  atk_f: u8,
+  dead_f: u8
+) -> r: Actor
+  ensures !r.is_monster || r.awake || r.attack_timer > 0
+{
+  var a = empty_actor()
+  a.active = true
+  a.alive = true
+  a.kind = kind
+  a.x = mt.x
+  a.y = mt.y
+  a.z = floor_z
+  a.angle = mt.angle
+  a.radius = fixed_from_int(rad)
+  a.height = fixed_from_int(h)
+  a.health = hp
+  a.solid = true
+  a.shootable = true
+  a.is_monster = true
+  a.attack_timer = 18
+  a.lump_idle = tex.find_sprite_lump(wad, b0, b1, b2, b3, 'A', '1')
+  a.lump_walk = tex.find_sprite_lump(wad, b0, b1, b2, b3, 'B', '1')
+  a.lump_atk = tex.find_sprite_lump(wad, b0, b1, b2, b3, atk_f, '1')
+  a.lump_dead = tex.find_sprite_lump(wad, b0, b1, b2, b3, dead_f, '0')
+  return a
+}
+
+fn make_pickup(
+  wad: &Wad,
+  tex: &Textures,
+  kind: ActorKind,
+  x: i32,
+  y: i32,
+  floor_z: i32,
+  b0: u8,
+  b1: u8,
+  b2: u8,
+  b3: u8
+) -> Actor {
+  var a = empty_actor()
+  a.active = true
+  a.alive = true
+  a.kind = kind
+  a.x = x
+  a.y = y
+  a.z = floor_z
+  a.radius = fixed_from_int(20)
+  a.height = fixed_from_int(16)
+  a.pickup = true
+  a.lump_idle = tex.find_sprite_lump(wad, b0, b1, b2, b3, 'A', '0')
+  a.lump_walk = a.lump_idle
+  a.lump_atk = a.lump_idle
+  a.lump_dead = a.lump_idle
+  return a
+}
+
+fn make_deco(
+  wad: &Wad,
+  tex: &Textures,
+  mt: MapThing,
+  floor_z: i32,
+  solid: bool,
+  b0: u8,
+  b1: u8,
+  b2: u8,
+  b3: u8,
+  frame: u8
+) -> Actor {
+  var a = empty_actor()
+  a.active = true
+  a.alive = true
+  a.kind = ActorKind.Decoration
+  a.x = mt.x
+  a.y = mt.y
+  a.z = floor_z
+  a.radius = fixed_from_int(16)
+  a.height = fixed_from_int(48)
+  a.solid = solid
+  a.lump_idle = tex.find_sprite_lump(wad, b0, b1, b2, b3, frame, '0')
+  a.lump_walk = a.lump_idle
+  a.lump_atk = a.lump_idle
+  a.lump_dead = a.lump_idle
+  return a
+}
+
+/// Spawn a live game actor from a WAD `MapThing` (returns `active == false` for non-actors).
+fn spawn_actor_from_thing(wad: &Wad, tex: &Textures, mt: MapThing, floor_z: i32) -> r: Actor
+  ensures !r.active || (mt.options & 16) == 0
+  ensures !r.active || !r.is_monster || (mt.options & 2) != 0
+{
+  // Skip multiplayer-only things (bit 4 = 16) and things absent on Hurt Me Plenty (bit 1 = 2).
+  if (mt.options & 16) != 0 || (mt.options & 2) == 0 {
+    return empty_actor()
+  }
+  let k = mt.kind
+  // Monsters
+  if k == 3004 {
+    return make_monster(wad, tex, ActorKind.Zombieman, mt, floor_z, 20, 20, 56, 'P', 'O', 'S', 'S', 'F', 'L')
+  }
+  if k == 9 {
+    return make_monster(wad, tex, ActorKind.ShotgunGuy, mt, floor_z, 30, 20, 56, 'S', 'P', 'O', 'S', 'F', 'L')
+  }
+  if k == 3001 {
+    return make_monster(wad, tex, ActorKind.Imp, mt, floor_z, 60, 20, 56, 'T', 'R', 'O', 'O', 'G', 'M')
+  }
+  if k == 3002 || k == 58 {
+    return make_monster(wad, tex, ActorKind.Demon, mt, floor_z, 150, 30, 56, 'S', 'A', 'R', 'G', 'F', 'N')
+  }
+  // Explosive Barrel
+  if k == 2035 {
+    var a = empty_actor()
+    a.active = true
+    a.alive = true
+    a.kind = ActorKind.Barrel
+    a.x = mt.x
+    a.y = mt.y
+    a.z = floor_z
+    a.radius = fixed_from_int(10)
+    a.height = fixed_from_int(42)
+    a.health = 20
+    a.solid = true
+    a.shootable = true
+    a.lump_idle = tex.find_sprite_lump(wad, 'B', 'A', 'R', '1', 'A', '0')
+    a.lump_walk = tex.find_sprite_lump(wad, 'B', 'A', 'R', '1', 'B', '0')
+    a.lump_atk = tex.find_sprite_lump(wad, 'B', 'E', 'X', 'P', 'C', '0')
+    a.lump_dead = tex.find_sprite_lump(wad, 'B', 'E', 'X', 'P', 'E', '0')
+    return a
+  }
+  // Health & Armor pickups
+  if k == 2012 { return make_pickup(wad, tex, ActorKind.Medikit, mt.x, mt.y, floor_z, 'M', 'E', 'D', 'I') }
+  if k == 2011 { return make_pickup(wad, tex, ActorKind.Stimpack, mt.x, mt.y, floor_z, 'S', 'T', 'I', 'M') }
+  if k == 2014 { return make_pickup(wad, tex, ActorKind.HealthBonus, mt.x, mt.y, floor_z, 'B', 'O', 'N', '1') }
+  if k == 2015 { return make_pickup(wad, tex, ActorKind.ArmorBonus, mt.x, mt.y, floor_z, 'B', 'O', 'N', '2') }
+  if k == 2018 { return make_pickup(wad, tex, ActorKind.GreenArmor, mt.x, mt.y, floor_z, 'A', 'R', 'M', '1') }
+  if k == 2019 { return make_pickup(wad, tex, ActorKind.BlueArmor, mt.x, mt.y, floor_z, 'A', 'R', 'M', '2') }
+  // Ammo & Weapons
+  if k == 2007 { return make_pickup(wad, tex, ActorKind.AmmoClip, mt.x, mt.y, floor_z, 'C', 'L', 'I', 'P') }
+  if k == 2048 { return make_pickup(wad, tex, ActorKind.AmmoBox, mt.x, mt.y, floor_z, 'A', 'M', 'M', 'O') }
+  if k == 2008 { return make_pickup(wad, tex, ActorKind.Shells, mt.x, mt.y, floor_z, 'S', 'H', 'E', 'L') }
+  if k == 2049 { return make_pickup(wad, tex, ActorKind.ShellBox, mt.x, mt.y, floor_z, 'S', 'B', 'O', 'X') }
+  if k == 2001 { return make_pickup(wad, tex, ActorKind.Shotgun, mt.x, mt.y, floor_z, 'S', 'H', 'O', 'T') }
+  if k == 2002 { return make_pickup(wad, tex, ActorKind.Chaingun, mt.x, mt.y, floor_z, 'M', 'G', 'U', 'N') }
+  // Keycards
+  if k == 5  { return make_pickup(wad, tex, ActorKind.BlueKey, mt.x, mt.y, floor_z, 'B', 'K', 'E', 'Y') }
+  if k == 6  { return make_pickup(wad, tex, ActorKind.YellowKey, mt.x, mt.y, floor_z, 'Y', 'K', 'E', 'Y') }
+  if k == 13 { return make_pickup(wad, tex, ActorKind.RedKey, mt.x, mt.y, floor_z, 'R', 'K', 'E', 'Y') }
+  // Classic Episode 1 decorations
+  if k == 2028 { return make_deco(wad, tex, mt, floor_z, true, 'C', 'O', 'L', 'U', 'A') }
+  if k == 48   { return make_deco(wad, tex, mt, floor_z, true, 'E', 'L', 'E', 'C', 'A') }
+  if k == 35   { return make_deco(wad, tex, mt, floor_z, true, 'C', 'B', 'R', 'A', 'A') }
+  if k == 34   { return make_deco(wad, tex, mt, floor_z, false, 'C', 'A', 'N', 'D', 'A') }
+  if k == 10 || k == 12 { return make_deco(wad, tex, mt, floor_z, false, 'P', 'L', 'A', 'Y', 'W') }
+  if k == 15   { return make_deco(wad, tex, mt, floor_z, false, 'P', 'L', 'A', 'Y', 'N') }
+  if k == 18   { return make_deco(wad, tex, mt, floor_z, false, 'P', 'O', 'S', 'S', 'L') }
+  if k == 19   { return make_deco(wad, tex, mt, floor_z, false, 'S', 'P', 'O', 'S', 'L') }
+  if k == 20   { return make_deco(wad, tex, mt, floor_z, false, 'T', 'R', 'O', 'O', 'M') }
+  if k == 24   { return make_deco(wad, tex, mt, floor_z, false, 'P', 'O', 'L', '5', 'A') }
+  return empty_actor()
+}
+
+fn make_fireball(x: i32, y: i32, z: i32, vx: i32, vy: i32, vz: i32, lump: i32) -> Actor {
+  var a = empty_actor()
+  a.active = true
+  a.alive = true
+  a.kind = ActorKind.Fireball
+  a.x = x
+  a.y = y
+  a.z = z
+  a.vx = vx
+  a.vy = vy
+  a.vz = vz
+  a.radius = fixed_from_int(6)
+  a.height = fixed_from_int(8)
+  a.is_projectile = true
+  a.fullbright = true
+  a.life_tics = 140
+  a.lump_idle = lump
+  a.lump_walk = lump
+  a.lump_atk = lump
+  a.lump_dead = lump
+  return a
+}
+
+fn make_effect_sprite(kind: ActorKind, x: i32, y: i32, z: i32, lump: i32, tics: i32, bright: bool) -> Actor {
+  var a = empty_actor()
+  a.active = true
+  a.alive = true
+  a.kind = kind
+  a.x = x
+  a.y = y
+  a.z = z
+  a.fullbright = bright
+  a.life_tics = tics
+  a.lump_idle = lump
+  a.lump_walk = lump
+  a.lump_atk = lump
+  a.lump_dead = lump
+  return a
+}
+
+fn make_drop_item(wad: &Wad, tex: &Textures, kind: ActorKind, x: i32, y: i32, floor_z: i32) -> Actor {
+  if kind == ActorKind.Shotgun {
+    return make_pickup(wad, tex, ActorKind.Shotgun, x, y, floor_z, 'S', 'H', 'O', 'T')
+  }
+  return make_pickup(wad, tex, ActorKind.AmmoClip, x, y, floor_z, 'C', 'L', 'I', 'P')
+}
+
+fn actor_sprite_lump(a: Actor, tic: i32) -> i32 {
+  if !a.alive {
+    return a.lump_dead
+  }
+  if a.kind == ActorKind.Barrel {
+    if ((tic / 10) & 1) == 0 {
+      return a.lump_idle
+    }
+    return a.lump_walk
+  }
+  if a.is_monster {
+    if a.attack_timer > 0 && a.attack_timer <= 8 {
+      return a.lump_atk
+    }
+    if a.awake && (((tic + a.anim_timer) / 6) & 1) == 1 {
+      return a.lump_walk
+    }
+  }
+  return a.lump_idle
+}

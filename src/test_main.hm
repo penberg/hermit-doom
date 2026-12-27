@@ -1,0 +1,153 @@
+//! Unit and headless integration test suite for Hermit DOOM.
+
+import std.alloc
+import std.vec
+import std.fs
+import math.fixed
+import math.trig
+import wad.wad
+import wad.textures
+import level.level
+import render.framebuffer
+import render.renderer
+import platform.platform
+import platform.headless
+import game.game
+
+fn test_fixed_math() {
+  assert(fixed_from_int(3) == 196608)
+  assert(fixed_to_int(fixed_from_int(-7)) == -7)
+  assert(fixed_mul(fixed_from_int(6), fixed_from_int(7)) == fixed_from_int(42))
+  assert(fixed_mul(fixed_from_int(-3), FRACUNIT / 2) == (0 - fixed_from_int(1) - FRACUNIT / 2))
+  assert(fixed_div(fixed_from_int(10), fixed_from_int(4)) == fixed_from_int(2) + FRACUNIT / 2)
+  assert(fixed_div(fixed_from_int(1), 0) == FIXED_MAX)
+  assert(fixed_div(fixed_from_int(-1), 0) == FIXED_MIN)
+  assert(isqrt_u64(0) == 0)
+  assert(isqrt_u64(144) == 12)
+  assert(approx_dist(fixed_from_int(3), fixed_from_int(4)) > fixed_from_int(4))
+}
+
+fn test_trig_tables() {
+  let trig = TrigTables.new()
+  assert(trig.sin(0) == 0)
+  assert(trig.cos(0) == FRACUNIT)
+  assert(trig.sin(ANG90) == FRACUNIT)
+  assert(trig.cos(ANG90) == 0)
+  assert(trig.sin(ANG180) == 0)
+  assert(trig.cos(ANG180) == 0 - FRACUNIT)
+  assert(trig.sin(ANG270) == 0 - FRACUNIT)
+  assert(trig.cos(ANG270) == 0)
+
+  // Check point_to_angle across cardinal directions
+  let a_east = trig.point_to_angle(fixed_from_int(10), 0)
+  let a_north = trig.point_to_angle(0, fixed_from_int(10))
+  let a_west = trig.point_to_angle(fixed_from_int(-10), 0)
+  let a_south = trig.point_to_angle(0, fixed_from_int(-10))
+  assert(a_east < 0x01000000)
+  assert(a_north > ANG90 - 0x01000000 && a_north < ANG90 + 0x01000000)
+  assert(a_west > ANG180 - 0x01000000 && a_west < ANG180 + 0x01000000)
+  assert(a_south > ANG270 - 0x01000000 && a_south < ANG270 + 0x01000000)
+
+  TrigTables.free(trig)
+}
+
+fn test_lump_name() {
+  let a = lump_name_from_slice("e1m1")
+  let b = lump_name_from_slice("E1M1")
+  assert(a == b)
+  assert(a.starts_with4('E', '1', 'M', '1'))
+  assert(lump_name_from_slice("-").is_empty())
+  assert(LumpName.empty().is_empty())
+}
+
+fn test_wad_and_e1m1_render() uses Fs {
+  match wad_load("doom1.wad") {
+    Err { .. } => {
+      print("SKIP: doom1.wad not found\n")
+    }
+    Ok { wad } => {
+      assert(wad.lump_count() > 1000)
+      assert(wad.find_lump(lump_name_from_slice("PLAYPAL")) >= 0)
+      assert(wad.find_lump(lump_name_from_slice("COLORMAP")) >= 0)
+      assert(wad.find_lump(lump_name_from_slice("E1M1")) >= 0)
+
+      let tex = Textures.load(wad)
+      assert(tex.sky_flat_id() >= 0)
+      assert(tex.sky_tex_id() >= 0)
+      assert(tex.stbar_lump() >= 0)
+      assert(tex.find_texture(lump_name_from_slice("STARTAN3")) >= 0)
+
+      let trig = TrigTables.new()
+      var renderer = Renderer.new()
+      var fb = Framebuffer.new()
+
+      match GameState.load(wad, tex, 1, 1, false) {
+        Err { .. } => {
+          assert(false)
+        }
+        Ok { game } => {
+          var g = game
+          let start_x = g.player_x()
+          let start_y = g.player_y()
+          assert(g.player_health() == 100)
+
+          // Step forward for 30 tics in the E1M1 start room and verify player moves
+          // cleanly without taking phantom damage from unseen/out-of-skill monsters.
+          var inp = empty_input()
+          inp.forward = true
+          var t: i32 = 0
+          while t < 30 {
+            g.step(wad, tex, trig, inp)
+            t = t + 1
+          }
+          assert(g.tic_count() == 30)
+          assert(g.player_x() != start_x || g.player_y() != start_y)
+          assert(g.player_health() == 100)
+
+          // Render a full 320x200 frame and check it has rich non-black pixels
+          g.render(wad, tex, trig, renderer, fb)
+          var hv = HeadlessVideo.new(1)
+          with f = &fb {
+            hv.present(f.as_rgb_slice(), SCREEN_W, SCREEN_H)
+          }
+          assert(hv.frames_presented() == 1)
+          assert(hv.last_checksum() > 0)
+
+          GameState.free(g)
+        }
+      }
+
+      // Verify all 9 Episode 1 maps (E1M1..E1M9) load and render cleanly
+      var m: i32 = 1
+      while m <= 9 {
+        match GameState.load(wad, tex, 1, m, false) {
+          Err { .. } => { assert(false) }
+          Ok { game } => {
+            var gm = game
+            gm.render(wad, tex, trig, renderer, fb)
+            GameState.free(gm)
+          }
+        }
+        m = m + 1
+      }
+
+      Framebuffer.free(fb)
+      Renderer.free(renderer)
+      TrigTables.free(trig)
+      Textures.free(tex)
+      Wad.free(wad)
+    }
+  }
+}
+
+fn main() {
+  test_fixed_math()
+  test_trig_tables()
+  test_lump_name()
+
+  let fs = SystemFs.new()
+  with fs: Fs {
+    test_wad_and_e1m1_render()
+  }
+  print("all hermit-doom tests passed\n")
+}

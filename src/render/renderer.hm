@@ -1,0 +1,1008 @@
+//! Authentic 320x200 DOOM software renderer: front-to-back BSP traversal,
+//! perspective-correct walls, flats, parallax sky, depth-buffered sprites,
+//! first-person weapons, status bar, and vector automap.
+
+import std.alloc
+import std.vec
+import math.fixed
+import math.trig
+import wad.wad
+import wad.textures
+import level.level
+import render.framebuffer
+
+export {
+  CameraView,
+  RenderSprite,
+  HudState,
+  Renderer,
+  Renderer.new,
+  Renderer.render_frame,
+  Renderer.free,
+}
+
+const CENTER_X: i32 = 160
+const CENTER_Y: i32 = 84
+const PROJ_DIST: i32 = 160
+// Near clip distance: 4 map units (4 * 65536)
+const NEAR_CLIP: i32 = 262144
+
+struct CameraView : Free {
+  x: i32,
+  y: i32,
+  z: i32,
+  angle: u32,
+  extra_light: i32,
+  tic: i32,
+  palette: usize,
+  automap: bool,
+  show_title: bool,
+}
+
+struct RenderSprite : Free {
+  x: i32,
+  y: i32,
+  z: i32,
+  lump_idx: i32,
+  fullbright: bool,
+  light_level: i32,
+}
+
+struct HudState : Free {
+  health: i32,
+  armor: i32,
+  ammo: i32,
+  bullets: i32,
+  shells: i32,
+  rockets: i32,
+  cells: i32,
+  weapon_lump: i32,
+  flash_lump: i32,
+  weapon_bob_x: i32,
+  weapon_bob_y: i32,
+  sector_light: i32,
+  key_blue: bool,
+  key_yellow: bool,
+  key_red: bool,
+  has_shotgun: bool,
+  has_chaingun: bool,
+}
+
+struct MaskedSeg : Free {
+  x1: i32,
+  x2: i32,
+  h1: i64,
+  z1: i64,
+  dh: i64,
+  dz: i64,
+  u1: i64,
+  du: i64,
+  tex_id: i32,
+  world_top: i32,
+  world_bot: i32,
+  tex_origin_z: i32,
+  light_level: i32,
+}
+
+struct ProjectedSprite : Free {
+  depth: i32,
+  horiz: i32,
+  z: i32,
+  lump_idx: i32,
+  fullbright: bool,
+  light_level: i32,
+}
+
+struct SegSpanParams : Free {
+  x_start: i32,
+  x_end: i32,
+  h1: i64,
+  z1: i64,
+  dh: i64,
+  dz: i64,
+  u1: i64,
+  du: i64,
+  fsec: Sector,
+  bsec: Sector,
+  fside: Sidedef,
+  has_back: bool,
+  front_sky: bool,
+  back_sky: bool,
+  mid_origin_z: i32,
+  top_origin_z: i32,
+  bot_origin_z: i32,
+}
+
+fn compute_colormap(light_level: i32, depth: i32, extra_light: i32) -> i32 {
+  var lvl = light_level
+  if lvl < 0 { lvl = 0 }
+  if lvl > 255 { lvl = 255 }
+  // Match DOOM's light scale: sector light 255 -> 0, 160 -> bright indoor (~6),
+  // with smooth distance darkening.
+  let light_num = lvl >> 4
+  let start_map = (15 - light_num) * 2
+  let depth_units = depth >> 16
+  var dist_atten = (depth_units / 40) - 4
+  if dist_atten < -4 {
+    dist_atten = -4
+  }
+  if dist_atten > 16 {
+    dist_atten = 16
+  }
+  var cmap = start_map + dist_atten - (extra_light * 2)
+  if cmap < 0 { cmap = 0 }
+  if cmap > 31 { cmap = 31 }
+  return cmap
+}
+
+/// Reusable software renderer owning its per-column clips, depth buffer, and BSP stack.
+struct Renderer : Linear {
+  ceil_clip: Vec<i32, SystemAllocator>,
+  floor_clip: Vec<i32, SystemAllocator>,
+  solid_col: Vec<u8, SystemAllocator>,
+  depth_buf: Vec<i32, SystemAllocator>,
+  bsp_stack: Vec<u16, SystemAllocator>,
+  masked_segs: Vec<MaskedSeg, SystemAllocator>,
+  proj_sprites: Vec<ProjectedSprite, SystemAllocator>,
+  seen_lines: Vec<u8, SystemAllocator>,
+  open_cols: i32,
+
+  fn new() -> Renderer {
+    var ceil_clip: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var floor_clip: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var solid_col: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var depth_buf: Vec<i32, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var bsp_stack: Vec<u16, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var masked_segs: Vec<MaskedSeg, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var proj_sprites: Vec<ProjectedSprite, SystemAllocator> = Vec.new(SystemAllocator.new())
+    let seen_lines: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
+
+    assert(ceil_clip.resize(SCREEN_W as usize, 0))
+    assert(floor_clip.resize(SCREEN_W as usize, VIEW_H))
+    assert(solid_col.resize(SCREEN_W as usize, 0))
+    assert(depth_buf.resize((SCREEN_W as usize) * (VIEW_H as usize), FIXED_MAX))
+    assert(bsp_stack.reserve(256))
+
+    return Renderer {
+      ceil_clip: ceil_clip,
+      floor_clip: floor_clip,
+      solid_col: solid_col,
+      depth_buf: depth_buf,
+      bsp_stack: bsp_stack,
+      masked_segs: masked_segs,
+      proj_sprites: proj_sprites,
+      seen_lines: seen_lines,
+      open_cols: SCREEN_W,
+    }
+  }
+
+  fn reset_frame(&!self) {
+    var x: usize = 0
+    while x < (SCREEN_W as usize) {
+      self.ceil_clip.set(x, 0)
+      self.floor_clip.set(x, VIEW_H)
+      self.solid_col.set(x, 0)
+      x = x + 1
+    }
+    let total: usize = (SCREEN_W as usize) * (VIEW_H as usize)
+    var i: usize = 0
+    while i < total {
+      self.depth_buf.set(i, FIXED_MAX)
+      i = i + 1
+    }
+    self.bsp_stack.clear()
+    self.masked_segs.clear()
+    self.proj_sprites.clear()
+    self.open_cols = SCREEN_W
+  }
+
+  fn draw_sky_column(
+    &!self,
+    fb: &!Framebuffer,
+    tex: &Textures,
+    cam: CameraView,
+    x: i32,
+    y0: i32,
+    y1: i32
+  ) {
+    let sky_id = tex.sky_tex_id()
+    if sky_id < 0 || y0 >= y1 {
+      return
+    }
+    // Map horizontal screen column + player yaw onto 256-wide SKY1 wrap.
+    let col_ang: u32 = ((CENTER_X - x) * 16777216 / 160) as u32
+    let sky_u: i32 = (((cam.angle + col_ang) >> 22) & 255) as i32
+    var y = y0
+    while y < y1 {
+      let sky_v = (y * 128) / VIEW_H
+      let px = tex.texture_pixel(sky_id, sky_u, sky_v)
+      fb.set_pixel(x, y, px)
+      y = y + 1
+    }
+  }
+
+  fn draw_flat_column(
+    &!self,
+    fb: &!Framebuffer,
+    wad: &Wad,
+    tex: &Textures,
+    cam: CameraView,
+    fwd_x: i32,
+    fwd_y: i32,
+    right_x: i32,
+    right_y: i32,
+    x: i32,
+    y0: i32,
+    y1: i32,
+    plane_z: i32,
+    flat_id_raw: i32,
+    light_level: i32
+  ) {
+    if y0 >= y1 {
+      return
+    }
+    let flat_id = tex.animate_flat(flat_id_raw, cam.tic)
+    let lump_idx = tex.flat_lump_idx(flat_id)
+    if lump_idx < 0 {
+      return
+    }
+    let rel_z: i64 = (plane_z - cam.z) as i64
+    if rel_z == 0 {
+      return
+    }
+    let hx_factor: i64 = (x - CENTER_X) as i64
+    with w = &wad {
+      let flat = w.lump_slice(lump_idx as usize)
+      if flat.len() < 4096 {
+        return
+      }
+      var y = y0
+      while y < y1 {
+        let dy: i64 = (CENTER_Y - y) as i64
+        if dy != 0 {
+          var row_depth64: i64 = (rel_z * (PROJ_DIST as i64)) / dy
+          if row_depth64 > 0 && row_depth64 < (FIXED_MAX as i64) {
+            let row_depth: i32 = row_depth64 as i32
+            let horiz: i32 = ((row_depth64 * hx_factor) / (PROJ_DIST as i64)) as i32
+            let wx = cam.x + fixed_mul(row_depth, fwd_x) + fixed_mul(horiz, right_x)
+            let wy = cam.y + fixed_mul(row_depth, fwd_y) + fixed_mul(horiz, right_y)
+            let fx: usize = ((wx >> 16) & 63) as usize
+            let fy: usize = (((0 - (wy >> 16)) & 63) as usize)
+            let raw_px = flat.get((fy << 6) | fx)
+            let cmap = compute_colormap(light_level, row_depth, cam.extra_light)
+            fb.set_pixel(x, y, tex.shade(cmap, raw_px))
+            let db_idx: usize = ((y * SCREEN_W) + x) as usize
+            if row_depth < self.depth_buf.get(db_idx) {
+              self.depth_buf.set(db_idx, row_depth)
+            }
+          }
+        }
+        y = y + 1
+      }
+    }
+  }
+
+  fn draw_wall_column(
+    &!self,
+    fb: &!Framebuffer,
+    tex: &Textures,
+    x: i32,
+    y0: i32,
+    y1: i32,
+    tex_id: i32,
+    tex_u: i32,
+    tex_origin_z: i32,
+    view_z: i32,
+    depth: i32,
+    cmap: i32
+  ) {
+    if tex_id < 0 || y0 >= y1 || depth <= 0 {
+      return
+    }
+    let info = tex.texture_info(tex_id)
+    if info.width <= 0 || info.height <= 0 {
+      return
+    }
+    // World Z step per screen pixel: depth / PROJ_DIST
+    let z_step: i64 = (depth as i64) / (PROJ_DIST as i64)
+    let start_world_z: i64 = (view_z as i64) + ((CENTER_Y - y0) as i64) * z_step
+    var tex_v_fixed: i64 = (tex_origin_z as i64) - start_world_z
+    var y = y0
+    while y < y1 {
+      let row: i32 = (tex_v_fixed >> 16) as i32
+      let raw_px = tex.texture_pixel(tex_id, tex_u, row)
+      fb.set_pixel(x, y, tex.shade(cmap, raw_px))
+      self.depth_buf.set(((y * SCREEN_W) + x) as usize, depth)
+      tex_v_fixed = tex_v_fixed + z_step
+      y = y + 1
+    }
+  }
+
+  fn render_seg(
+    &!self,
+    fb: &!Framebuffer,
+    wad: &Wad,
+    tex: &Textures,
+    lvl: &Level,
+    cam: CameraView,
+    fwd_x: i32,
+    fwd_y: i32,
+    right_x: i32,
+    right_y: i32,
+    seg_idx: usize
+  ) {
+    let seg = lvl.seg(seg_idx)
+    if seg.front_sector < 0 || seg.front_side < 0 {
+      return
+    }
+    let v1 = lvl.vertex(seg.v1 as usize)
+    let v2 = lvl.vertex(seg.v2 as usize)
+
+    let dx1 = v1.x - cam.x
+    let dy1 = v1.y - cam.y
+    let dx2 = v2.x - cam.x
+    let dy2 = v2.y - cam.y
+
+    var z1: i64 = (((dx1 as i64) * (fwd_x as i64) + (dy1 as i64) * (fwd_y as i64)) >> 16)
+    var h1: i64 = (((dx1 as i64) * (right_x as i64) + (dy1 as i64) * (right_y as i64)) >> 16)
+    var z2: i64 = (((dx2 as i64) * (fwd_x as i64) + (dy2 as i64) * (fwd_y as i64)) >> 16)
+    var h2: i64 = (((dx2 as i64) * (right_x as i64) + (dy2 as i64) * (right_y as i64)) >> 16)
+
+    let near: i64 = NEAR_CLIP as i64
+    if z1 < near && z2 < near {
+      return
+    }
+
+    // Seg length in 16.16 fixed-point for accurate horizontal texture U mapping.
+    let sdx: i64 = ((v2.x - v1.x) >> 16) as i64
+    let sdy: i64 = ((v2.y - v1.y) >> 16) as i64
+    let seg_len_int: i64 = isqrt_u64((sdx * sdx + sdy * sdy) as u64) as i64
+    let fside = lvl.sidedef(seg.front_side as usize)
+    var u1: i64 = (seg.offset as i64) + (fside.x_offset as i64)
+    var u2: i64 = u1 + (seg_len_int << 16)
+
+    if z1 < near {
+      let dz_clip = z2 - z1
+      if dz_clip == 0 { return }
+      let t_num = near - z1
+      h1 = h1 + ((h2 - h1) * t_num) / dz_clip
+      u1 = u1 + ((u2 - u1) * t_num) / dz_clip
+      z1 = near
+    } else if z2 < near {
+      let dz_clip = z1 - z2
+      if dz_clip == 0 { return }
+      let t_num = near - z2
+      h2 = h2 + ((h1 - h2) * t_num) / dz_clip
+      u2 = u2 + ((u1 - u2) * t_num) / dz_clip
+      z2 = near
+    }
+
+    let sx1_64 = (CENTER_X as i64) + (h1 * (PROJ_DIST as i64)) / z1
+    let sx2_64 = (CENTER_X as i64) + (h2 * (PROJ_DIST as i64)) / z2
+    if sx1_64 >= sx2_64 {
+      return
+    }
+    if sx2_64 <= 0 || sx1_64 >= (SCREEN_W as i64) {
+      return
+    }
+
+    var x_start: i32 = sx1_64 as i32
+    var x_end: i32 = sx2_64 as i32
+    if x_start < 0 { x_start = 0 }
+    if x_end > SCREEN_W { x_end = SCREEN_W }
+
+    // Mark linedef seen for the automap.
+    if seg.linedef >= 0 && (seg.linedef as usize) < self.seen_lines.len() {
+      self.seen_lines.set(seg.linedef as usize, 1)
+    }
+
+    let fsec = lvl.sector(seg.front_sector as usize)
+    let ld_flags = lvl.linedef(seg.linedef as usize).flags
+    let has_back = seg.back_sector >= 0
+    var bsec = fsec
+    if has_back {
+      bsec = lvl.sector(seg.back_sector as usize)
+    }
+
+    let dh = h2 - h1
+    let dz = z2 - z1
+    let du = u2 - u1
+    let sky_flat = tex.sky_flat_id()
+    let front_sky = fsec.ceiling_flat == sky_flat
+    let back_sky = has_back && bsec.ceiling_flat == sky_flat
+
+    // Precompute vertical texture anchor origins per DOOM pegging rules.
+    var mid_origin_z: i32 = fsec.ceiling_height + fside.y_offset
+    if fside.mid_tex >= 0 {
+      let mh = tex.texture_info(fside.mid_tex).height << 16
+      if (ld_flags & ML_DONTPEGBOTTOM) != 0 {
+        mid_origin_z = fsec.floor_height + mh + fside.y_offset
+      }
+    }
+    var top_origin_z: i32 = fsec.ceiling_height + fside.y_offset
+    if has_back && fside.top_tex >= 0 {
+      let th = tex.texture_info(fside.top_tex).height << 16
+      if (ld_flags & ML_DONTPEGTOP) == 0 {
+        top_origin_z = bsec.ceiling_height + th + fside.y_offset
+      }
+    }
+    var bot_origin_z: i32 = bsec.floor_height + fside.y_offset
+    if has_back && (ld_flags & ML_DONTPEGBOTTOM) != 0 {
+      bot_origin_z = fsec.ceiling_height + fside.y_offset
+    }
+
+    // Queue transparent midtexture for two-sided portals (bars, fences, grates).
+    if has_back && fside.mid_tex >= 0 {
+      let open_top = fixed_min(fsec.ceiling_height, bsec.ceiling_height)
+      let open_bot = fixed_max(fsec.floor_height, bsec.floor_height)
+      if open_top > open_bot {
+        var mask_orig = open_top + fside.y_offset
+        if (ld_flags & ML_DONTPEGBOTTOM) != 0 {
+          let mh = tex.texture_info(fside.mid_tex).height << 16
+          mask_orig = open_bot + mh + fside.y_offset
+        }
+        assert(self.masked_segs.push(MaskedSeg {
+          x1: x_start,
+          x2: x_end,
+          h1: h1,
+          z1: z1,
+          dh: dh,
+          dz: dz,
+          u1: u1,
+          du: du,
+          tex_id: fside.mid_tex,
+          world_top: open_top,
+          world_bot: open_bot,
+          tex_origin_z: mask_orig,
+          light_level: fsec.light_level,
+        }))
+      }
+    }
+
+    let params = SegSpanParams {
+      x_start: x_start,
+      x_end: x_end,
+      h1: h1,
+      z1: z1,
+      dh: dh,
+      dz: dz,
+      u1: u1,
+      du: du,
+      fsec: fsec,
+      bsec: bsec,
+      fside: fside,
+      has_back: has_back,
+      front_sky: front_sky,
+      back_sky: back_sky,
+      mid_origin_z: mid_origin_z,
+      top_origin_z: top_origin_z,
+      bot_origin_z: bot_origin_z,
+    }
+    self.render_seg_columns(fb, wad, tex, cam, fwd_x, fwd_y, right_x, right_y, params)
+  }
+
+  fn render_seg_columns(
+    &!self,
+    fb: &!Framebuffer,
+    wad: &Wad,
+    tex: &Textures,
+    cam: CameraView,
+    fwd_x: i32,
+    fwd_y: i32,
+    right_x: i32,
+    right_y: i32,
+    p: SegSpanParams
+  ) {
+    let near: i64 = NEAR_CLIP as i64
+    var x = p.x_start
+    while x < p.x_end {
+      let xu = x as usize
+      if self.solid_col.get(xu) != 0 {
+        x = x + 1
+        continue
+      }
+      let c_top = self.ceil_clip.get(xu)
+      let c_bot = self.floor_clip.get(xu)
+      if c_top >= c_bot {
+        self.solid_col.set(xu, 1)
+        self.open_cols = self.open_cols - 1
+        x = x + 1
+        continue
+      }
+
+      // Exact perspective-correct intersection along seg for screen column `x`.
+      let k: i64 = (x - CENTER_X) as i64
+      let num: i64 = k * p.z1 - (PROJ_DIST as i64) * p.h1
+      let den: i64 = (PROJ_DIST as i64) * p.dh - k * p.dz
+      var depth64: i64 = p.z1
+      var tex_u64: i64 = p.u1
+      if den != 0 {
+        var tc: i64 = (num << 16) / den
+        if tc < 0 { tc = 0 }
+        if tc > 65536 { tc = 65536 }
+        depth64 = p.z1 + ((p.dz * tc) >> 16)
+        tex_u64 = p.u1 + ((p.du * tc) >> 16)
+      }
+      if depth64 < near {
+        depth64 = near
+      }
+      let depth: i32 = depth64 as i32
+      let tex_u: i32 = (tex_u64 >> 16) as i32
+
+      let y_top_raw: i64 = (CENTER_Y as i64) - (((p.fsec.ceiling_height - cam.z) as i64) * (PROJ_DIST as i64)) / depth64
+      let y_bot_raw: i64 = (CENTER_Y as i64) - (((p.fsec.floor_height - cam.z) as i64) * (PROJ_DIST as i64)) / depth64
+      let y_top = fixed_clamp(y_top_raw as i32, c_top, c_bot)
+      let y_bot = fixed_clamp(y_bot_raw as i32, c_top, c_bot)
+
+      // 1. Ceiling span above front wall top
+      if y_top > c_top {
+        if p.front_sky {
+          self.draw_sky_column(fb, tex, cam, x, c_top, y_top)
+        } else {
+          self.draw_flat_column(
+            fb, wad, tex, cam, fwd_x, fwd_y, right_x, right_y,
+            x, c_top, y_top, p.fsec.ceiling_height, p.fsec.ceiling_flat, p.fsec.light_level
+          )
+        }
+      }
+
+      // 2. Floor span below front wall bottom
+      if y_bot < c_bot {
+        self.draw_flat_column(
+          fb, wad, tex, cam, fwd_x, fwd_y, right_x, right_y,
+          x, y_bot, c_bot, p.fsec.floor_height, p.fsec.floor_flat, p.fsec.light_level
+        )
+      }
+
+      let cmap = compute_colormap(p.fsec.light_level, depth, cam.extra_light)
+
+      if !p.has_back {
+        // One-sided solid wall
+        self.draw_wall_column(fb, tex, x, y_top, y_bot, p.fside.mid_tex, tex_u, p.mid_origin_z, cam.z, depth, cmap)
+        self.ceil_clip.set(xu, c_bot)
+        self.solid_col.set(xu, 1)
+        self.open_cols = self.open_cols - 1
+      } else {
+        // Two-sided portal
+        var new_top = y_top
+        var new_bot = y_bot
+
+        if p.bsec.ceiling_height < p.fsec.ceiling_height {
+          let by_top_raw: i64 = (CENTER_Y as i64) - (((p.bsec.ceiling_height - cam.z) as i64) * (PROJ_DIST as i64)) / depth64
+          let by_top = fixed_clamp(by_top_raw as i32, c_top, c_bot)
+          if p.front_sky && p.back_sky {
+            if by_top > y_top {
+              self.draw_sky_column(fb, tex, cam, x, y_top, by_top)
+            }
+          } else if by_top > y_top {
+            self.draw_wall_column(fb, tex, x, y_top, by_top, p.fside.top_tex, tex_u, p.top_origin_z, cam.z, depth, cmap)
+          }
+          if by_top > new_top {
+            new_top = by_top
+          }
+        }
+
+        if p.bsec.floor_height > p.fsec.floor_height {
+          let by_bot_raw: i64 = (CENTER_Y as i64) - (((p.bsec.floor_height - cam.z) as i64) * (PROJ_DIST as i64)) / depth64
+          let by_bot = fixed_clamp(by_bot_raw as i32, c_top, c_bot)
+          if y_bot > by_bot {
+            self.draw_wall_column(fb, tex, x, by_bot, y_bot, p.fside.bottom_tex, tex_u, p.bot_origin_z, cam.z, depth, cmap)
+          }
+          if by_bot < new_bot {
+            new_bot = by_bot
+          }
+        }
+
+        self.ceil_clip.set(xu, new_top)
+        self.floor_clip.set(xu, new_bot)
+        if new_top >= new_bot {
+          self.solid_col.set(xu, 1)
+          self.open_cols = self.open_cols - 1
+        }
+      }
+
+      x = x + 1
+    }
+  }
+
+  fn render_masked_segs(&self, fb: &!Framebuffer, tex: &Textures, cam: CameraView) {
+    var i = self.masked_segs.len()
+    let near: i64 = NEAR_CLIP as i64
+    while i > 0 {
+      i = i - 1
+      let ms = self.masked_segs.get(i)
+      var x = ms.x1
+      while x < ms.x2 {
+        let k: i64 = (x - CENTER_X) as i64
+        let num: i64 = k * ms.z1 - (PROJ_DIST as i64) * ms.h1
+        let den: i64 = (PROJ_DIST as i64) * ms.dh - k * ms.dz
+        var depth64: i64 = ms.z1
+        var tex_u64: i64 = ms.u1
+        if den != 0 {
+          var tc: i64 = (num << 16) / den
+          if tc < 0 { tc = 0 }
+          if tc > 65536 { tc = 65536 }
+          depth64 = ms.z1 + ((ms.dz * tc) >> 16)
+          tex_u64 = ms.u1 + ((ms.du * tc) >> 16)
+        }
+        if depth64 >= near {
+          let depth: i32 = depth64 as i32
+          let tex_u: i32 = (tex_u64 >> 16) as i32
+          let y0_raw: i64 = (CENTER_Y as i64) - (((ms.world_top - cam.z) as i64) * (PROJ_DIST as i64)) / depth64
+          let y1_raw: i64 = (CENTER_Y as i64) - (((ms.world_bot - cam.z) as i64) * (PROJ_DIST as i64)) / depth64
+          let y0 = fixed_clamp(y0_raw as i32, 0, VIEW_H)
+          let y1 = fixed_clamp(y1_raw as i32, 0, VIEW_H)
+          if y0 < y1 {
+            let cmap = compute_colormap(ms.light_level, depth, cam.extra_light)
+            let z_step: i64 = depth64 / (PROJ_DIST as i64)
+            let start_wz: i64 = (cam.z as i64) + ((CENTER_Y - y0) as i64) * z_step
+            var tv: i64 = (ms.tex_origin_z as i64) - start_wz
+            var y = y0
+            while y < y1 {
+              let db_idx: usize = ((y * SCREEN_W) + x) as usize
+              if depth < self.depth_buf.get(db_idx) {
+                let row: i32 = (tv >> 16) as i32
+                if tex.texture_opaque(ms.tex_id, tex_u, row) {
+                  let raw_px = tex.texture_pixel(ms.tex_id, tex_u, row)
+                  fb.set_pixel(x, y, tex.shade(cmap, raw_px))
+                }
+              }
+              tv = tv + z_step
+              y = y + 1
+            }
+          }
+        }
+        x = x + 1
+      }
+    }
+  }
+
+  fn render_sprites<R: Region>(
+    &!self,
+    fb: &!Framebuffer,
+    wad: &Wad,
+    tex: &Textures,
+    cam: CameraView,
+    fwd_x: i32,
+    fwd_y: i32,
+    right_x: i32,
+    right_y: i32,
+    sprites: Slice<RenderSprite, R>
+  ) {
+    self.proj_sprites.clear()
+    var i: usize = 0
+    while i < sprites.len() {
+      let sp = sprites.get(i)
+      if sp.lump_idx >= 0 {
+        let dx = sp.x - cam.x
+        let dy = sp.y - cam.y
+        let depth64: i64 = (((dx as i64) * (fwd_x as i64) + (dy as i64) * (fwd_y as i64)) >> 16)
+        if depth64 >= (NEAR_CLIP as i64) && depth64 < (FIXED_MAX as i64) {
+          let horiz64: i64 = (((dx as i64) * (right_x as i64) + (dy as i64) * (right_y as i64)) >> 16)
+          assert(self.proj_sprites.push(ProjectedSprite {
+            depth: depth64 as i32,
+            horiz: horiz64 as i32,
+            z: sp.z,
+            lump_idx: sp.lump_idx,
+            fullbright: sp.fullbright,
+            light_level: sp.light_level,
+          }))
+        }
+      }
+      i = i + 1
+    }
+
+    // Insertion sort back-to-front (largest depth first).
+    var s: usize = 1
+    while s < self.proj_sprites.len() {
+      let key = self.proj_sprites.get(s)
+      var j = s
+      while j > 0 && self.proj_sprites.get(j - 1).depth < key.depth {
+        self.proj_sprites.set(j, self.proj_sprites.get(j - 1))
+        j = j - 1
+      }
+      self.proj_sprites.set(j, key)
+      s = s + 1
+    }
+
+    // Draw each sprite against the pixel depth buffer.
+    var k: usize = 0
+    while k < self.proj_sprites.len() {
+      let sp = self.proj_sprites.get(k)
+      let depth64: i64 = sp.depth as i64
+      let sx_center: i32 = CENTER_X + (((sp.horiz as i64) * (PROJ_DIST as i64)) / depth64) as i32
+
+      with w = &wad {
+        let patch = w.lump_slice(sp.lump_idx as usize)
+        if patch.len() >= 8 {
+          let hdr = read_patch_header(patch)
+          if hdr.width > 0 && hdr.height > 0 && patch.len() >= 8 + (hdr.width as usize) * 4 {
+            let screen_w: i32 = (((hdr.width as i64) * (PROJ_DIST as i64) * (FRACUNIT as i64)) / depth64) as i32
+            let screen_h: i32 = (((hdr.height as i64) * (PROJ_DIST as i64) * (FRACUNIT as i64)) / depth64) as i32
+            if screen_w > 0 && screen_h > 0 && screen_w < 2048 && screen_h < 2048 {
+              let left_px: i32 = (((hdr.left_offset as i64) * (PROJ_DIST as i64) * (FRACUNIT as i64)) / depth64) as i32
+              let x0 = sx_center - left_px
+              let x1 = x0 + screen_w
+              let world_top = sp.z + (hdr.top_offset << 16)
+              let y0: i32 = CENTER_Y - ((((world_top - cam.z) as i64) * (PROJ_DIST as i64)) / depth64) as i32
+              var cmap = 0
+              if !sp.fullbright {
+                cmap = compute_colormap(sp.light_level, sp.depth, cam.extra_light)
+              }
+
+              var cx = x0
+              if cx < 0 { cx = 0 }
+              var cx_end = x1
+              if cx_end > SCREEN_W { cx_end = SCREEN_W }
+
+              while cx < cx_end {
+                let pcol = ((cx - x0) * hdr.width) / screen_w
+                if pcol >= 0 && pcol < hdr.width {
+                  let col_off_i = read_i32_le(patch, 8 + (pcol as usize) * 4)
+                  if col_off_i >= 0 && (col_off_i as usize) < patch.len() {
+                    var pos: usize = col_off_i as usize
+                    while pos < patch.len() {
+                      let topdelta = patch.get(pos)
+                      if topdelta == 0xFF { break }
+                      if pos + 3 >= patch.len() { break }
+                      let plen = patch.get(pos + 1) as i32
+                      let src_base = pos + 3
+                      if src_base + (plen as usize) + 1 > patch.len() { break }
+
+                      let py0 = y0 + (((topdelta as i32) * screen_h) / hdr.height)
+                      let py1 = y0 + ((((topdelta as i32) + plen) * screen_h) / hdr.height)
+                      var cy = py0
+                      if cy < 0 { cy = 0 }
+                      var cy_end = py1
+                      if cy_end > VIEW_H { cy_end = VIEW_H }
+
+                      while cy < cy_end {
+                        let db_idx: usize = ((cy * SCREEN_W) + cx) as usize
+                        if sp.depth < self.depth_buf.get(db_idx) {
+                          var prow = (((cy - y0) * hdr.height) / screen_h) - (topdelta as i32)
+                          if prow < 0 { prow = 0 }
+                          if prow >= plen { prow = plen - 1 }
+                          let raw_px = patch.get(src_base + (prow as usize))
+                          fb.set_pixel(cx, cy, tex.shade(cmap, raw_px))
+                        }
+                        cy = cy + 1
+                      }
+                      pos = src_base + (plen as usize) + 1
+                    }
+                  }
+                }
+                cx = cx + 1
+              }
+            }
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
+
+  fn draw_tall_number(&self, fb: &!Framebuffer, wad: &Wad, tex: &Textures, right_x: i32, y: i32, val_in: i32) {
+    var val = val_in
+    if val < 0 { val = 0 }
+    if val > 999 { val = 999 }
+    var x = right_x
+    if val == 0 {
+      fb.draw_patch(wad, tex.tall_num_lump(0), x - 14, y, false)
+      return
+    }
+    while val > 0 {
+      let d = val % 10
+      x = x - 14
+      fb.draw_patch(wad, tex.tall_num_lump(d), x, y, false)
+      val = val / 10
+    }
+  }
+
+  fn draw_small_number(&self, fb: &!Framebuffer, wad: &Wad, tex: &Textures, right_x: i32, y: i32, val_in: i32) {
+    var val = val_in
+    if val < 0 { val = 0 }
+    if val > 999 { val = 999 }
+    var x = right_x
+    if val == 0 {
+      fb.draw_patch(wad, tex.small_num_lump(0), x - 4, y, false)
+      return
+    }
+    while val > 0 {
+      let d = val % 10
+      x = x - 4
+      fb.draw_patch(wad, tex.small_num_lump(d), x, y, false)
+      val = val / 10
+    }
+  }
+
+  fn draw_hud(&self, fb: &!Framebuffer, wad: &Wad, tex: &Textures, hud: HudState, extra_light: i32, draw_weapon: bool) {
+    // 1. First-person weapon sprite & muzzle flash (omitted on automap)
+    if draw_weapon {
+      let w_cmap = compute_colormap(hud.sector_light, 0, extra_light)
+      if hud.weapon_lump >= 0 {
+        fb.draw_patch_scaled(wad, tex, hud.weapon_lump, hud.weapon_bob_x, hud.weapon_bob_y, w_cmap)
+      }
+      if hud.flash_lump >= 0 {
+        fb.draw_patch_scaled(wad, tex, hud.flash_lump, hud.weapon_bob_x, hud.weapon_bob_y, 0)
+      }
+    }
+
+    // 2. Classic DOOM status bar at y = 168 (plus single-player ARMS overlay)
+    let stbar = tex.stbar_lump()
+    if stbar >= 0 {
+      fb.draw_patch(wad, stbar, 0, VIEW_H, false)
+    } else {
+      fb.fill_rect(0, VIEW_H, SCREEN_W, STBAR_H, 100)
+    }
+    let starms = tex.starms_lump()
+    if starms >= 0 {
+      fb.draw_patch(wad, starms, 104, VIEW_H, false)
+    }
+
+    // Owned weapon indicators in ARMS box (2 = Pistol, 3 = Shotgun, 4 = Chaingun)
+    fb.draw_patch(wad, tex.small_num_lump(2), 111, 172, false)
+    if hud.has_shotgun {
+      fb.draw_patch(wad, tex.small_num_lump(3), 123, 172, false)
+    }
+    if hud.has_chaingun {
+      fb.draw_patch(wad, tex.small_num_lump(4), 135, 172, false)
+    }
+
+    // Ammo, Health%, Armor%
+    self.draw_tall_number(fb, wad, tex, 44, 171, hud.ammo)
+    self.draw_tall_number(fb, wad, tex, 90, 171, hud.health)
+    fb.draw_patch(wad, tex.tall_percent_lump(), 90, 171, false)
+    self.draw_tall_number(fb, wad, tex, 221, 171, hud.armor)
+    fb.draw_patch(wad, tex.tall_percent_lump(), 221, 171, false)
+
+    // Doomguy face
+    fb.draw_patch(wad, tex.face_lump(hud.health), 143, 168, false)
+
+    // Keycards indicator boxes
+    if hud.key_blue {
+      fb.fill_rect(239, 171, 7, 5, 200)
+    }
+    if hud.key_yellow {
+      fb.fill_rect(239, 181, 7, 5, 231)
+    }
+    if hud.key_red {
+      fb.fill_rect(239, 191, 7, 5, 176)
+    }
+
+    // Small current & max ammo counters on right side of status bar
+    self.draw_small_number(fb, wad, tex, 288, 173, hud.bullets)
+    self.draw_small_number(fb, wad, tex, 288, 179, hud.shells)
+    self.draw_small_number(fb, wad, tex, 288, 185, hud.rockets)
+    self.draw_small_number(fb, wad, tex, 288, 191, hud.cells)
+    self.draw_small_number(fb, wad, tex, 314, 173, 200)
+    self.draw_small_number(fb, wad, tex, 314, 179, 50)
+    self.draw_small_number(fb, wad, tex, 314, 185, 50)
+    self.draw_small_number(fb, wad, tex, 314, 191, 300)
+  }
+
+  fn draw_automap(&self, fb: &!Framebuffer, lvl: &Level, trig: &TrigTables, cam: CameraView) {
+    fb.fill_rect(0, 0, SCREEN_W, VIEW_H, 0)
+    let scale_shift: i32 = 20 // 16 map units per pixel
+    var i: usize = 0
+    let n = lvl.linedef_count()
+    while i < n {
+      let ld = lvl.linedef(i)
+      if i < self.seen_lines.len() && self.seen_lines.get(i) != 0 {
+        let v1 = lvl.vertex(ld.v1 as usize)
+        let v2 = lvl.vertex(ld.v2 as usize)
+        let x1 = CENTER_X + ((v1.x - cam.x) >> scale_shift)
+        let y1 = CENTER_Y - ((v1.y - cam.y) >> scale_shift)
+        let x2 = CENTER_X + ((v2.x - cam.x) >> scale_shift)
+        let y2 = CENTER_Y - ((v2.y - cam.y) >> scale_shift)
+        var col: u8 = 176 // red: solid 1-sided wall
+        if ld.back_sector >= 0 {
+          col = 64 // brown: two-sided height change
+          let fs = lvl.sector(ld.front_sector as usize)
+          let bs = lvl.sector(ld.back_sector as usize)
+          if fs.ceiling_height != bs.ceiling_height {
+            col = 231 // yellow: ceiling/door change
+          }
+        }
+        fb.draw_line(x1, y1, x2, y2, col)
+      }
+      i = i + 1
+    }
+    // Player arrow
+    let fx = (trig.cos(cam.angle) * 7) >> 16
+    let fy = (trig.sin(cam.angle) * 7) >> 16
+    let rx = (trig.sin(cam.angle) * 4) >> 16
+    let ry = (0 - trig.cos(cam.angle) * 4) >> 16
+    fb.draw_line(CENTER_X - fx, CENTER_Y + fy, CENTER_X + fx, CENTER_Y - fy, 4)
+    fb.draw_line(CENTER_X + fx, CENTER_Y - fy, CENTER_X + rx, CENTER_Y - ry, 4)
+    fb.draw_line(CENTER_X + fx, CENTER_Y - fy, CENTER_X - rx, CENTER_Y + ry, 4)
+  }
+
+  /// Render a full 320x200 DOOM frame into `fb` and resolve to 32-bit RGB.
+  fn render_frame<R: Region>(
+    &!self,
+    fb: &!Framebuffer,
+    wad: &Wad,
+    tex: &Textures,
+    lvl: &Level,
+    trig: &TrigTables,
+    cam: CameraView,
+    sprites: Slice<RenderSprite, R>,
+    hud: HudState
+  ) {
+    if self.seen_lines.len() != lvl.linedef_count() {
+      self.seen_lines.clear()
+      assert(self.seen_lines.resize(lvl.linedef_count(), 0))
+    }
+    if cam.show_title {
+      fb.clear(0)
+      fb.draw_patch(wad, tex.titlepic_lump(), 0, 0, false)
+      fb.resolve_rgb(tex, 0)
+      return
+    }
+
+    if cam.automap {
+      self.draw_automap(fb, lvl, trig, cam)
+      self.draw_hud(fb, wad, tex, hud, cam.extra_light, false)
+      fb.resolve_rgb(tex, cam.palette)
+      return
+    }
+
+    self.reset_frame()
+    fb.fill_rect(0, 0, SCREEN_W, VIEW_H, 0)
+
+    let fwd_x = trig.cos(cam.angle)
+    let fwd_y = trig.sin(cam.angle)
+    let right_x = fwd_y
+    let right_y = 0 - fwd_x
+
+    // Iterative front-to-back BSP traversal.
+    let num_nodes = lvl.node_count()
+    if num_nodes > 0 {
+      assert(self.bsp_stack.push((num_nodes - 1) as u16))
+      while !self.bsp_stack.is_empty() && self.open_cols > 0 {
+        let child = self.bsp_stack.pop()
+        if (child & NF_SUBSECTOR) != 0 {
+          let ss_idx = (child & 0x7FFF) as usize
+          let ss = lvl.subsector(ss_idx)
+          var s: usize = 0
+          while s < ss.num_segs && self.open_cols > 0 {
+            self.render_seg(fb, wad, tex, lvl, cam, fwd_x, fwd_y, right_x, right_y, ss.first_seg + s)
+            s = s + 1
+          }
+        } else {
+          let node = lvl.node(child as usize)
+          let side = node_point_on_side(node, cam.x, cam.y)
+          // Push far side first so near side pops first (front-to-back!).
+          if side == 0 {
+            assert(self.bsp_stack.push(node.left_child))
+            assert(self.bsp_stack.push(node.right_child))
+          } else {
+            assert(self.bsp_stack.push(node.right_child))
+            assert(self.bsp_stack.push(node.left_child))
+          }
+        }
+      }
+    }
+
+    // Masked two-sided wall midtextures (bars/fences) and depth-sorted sprites.
+    self.render_masked_segs(fb, tex, cam)
+    self.render_sprites(fb, wad, tex, cam, fwd_x, fwd_y, right_x, right_y, sprites)
+    self.draw_hud(fb, wad, tex, hud, cam.extra_light, true)
+    fb.resolve_rgb(tex, cam.palette)
+  }
+
+  fn free(r: Renderer) {
+    match r {
+      Renderer { ceil_clip, floor_clip, solid_col, depth_buf, bsp_stack, masked_segs, proj_sprites, seen_lines, .. } => {
+        Vec.free(ceil_clip)
+        Vec.free(floor_clip)
+        Vec.free(solid_col)
+        Vec.free(depth_buf)
+        Vec.free(bsp_stack)
+        Vec.free(masked_segs)
+        Vec.free(proj_sprites)
+        Vec.free(seen_lines)
+      }
+    }
+  }
+}

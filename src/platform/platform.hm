@@ -1,0 +1,62 @@
+//! Platform effect interfaces (`Video`, `Input`, `Clock`) decoupling the pure
+//! DOOM engine from OS/windowing backends and enabling deterministic tests.
+
+export {
+  InputState,
+  empty_input,
+  Video,
+  Input,
+  Clock,
+}
+
+/// Per-tic snapshot of player controls.
+struct InputState : Free {
+  forward: bool,
+  backward: bool,
+  strafe_left: bool,
+  strafe_right: bool,
+  turn_left: bool,
+  turn_right: bool,
+  run: bool,
+  fire: bool,
+  use_pressed: bool,
+  automap_toggle: bool,
+  weapon_select: i32,
+  quit: bool,
+  any_key: bool,
+}
+
+fn empty_input() -> InputState {
+  return InputState {
+    forward: false,
+    backward: false,
+    strafe_left: false,
+    strafe_right: false,
+    turn_left: false,
+    turn_right: false,
+    run: false,
+    fire: false,
+    use_pressed: false,
+    automap_toggle: false,
+    weapon_select: 0,
+    quit: false,
+    any_key: false,
+  }
+}
+
+/// Framebuffer presentation effect.
+effect Video {
+  fn present<R: Region>(rgb: Slice<u32, R>, width: i32, height: i32)
+  fn is_open() -> bool
+}
+
+/// Player input polling effect.
+effect Input {
+  fn poll() -> InputState
+}
+
+/// Monotonic clock and frame-pacing effect.
+effect Clock {
+  fn now_ms() -> u64
+  fn sleep_ms(ms: u64)
+}

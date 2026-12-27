@@ -1,0 +1,148 @@
+//! Deterministic headless handlers for `Video`, `Input`, and `Clock` used by
+//! automated tests and `--headless` screenshot rendering.
+
+import platform.platform
+
+export {
+  HeadlessVideo,
+  HeadlessVideo.new,
+  HeadlessVideo.present,
+  HeadlessVideo.is_open,
+  HeadlessVideo.frames_presented,
+  HeadlessVideo.last_checksum,
+  ScriptedInput,
+  ScriptedInput.new,
+  ScriptedInput.demo,
+  ScriptedInput.poll,
+  FakeClock,
+  FakeClock.new,
+  FakeClock.now_ms,
+  FakeClock.sleep_ms,
+}
+
+struct HeadlessVideo : Video {
+  frames: i32,
+  max_frames: i32,
+  checksum: u64,
+
+  fn new(max_frames: i32) -> HeadlessVideo {
+    return HeadlessVideo {
+      frames: 0,
+      max_frames: max_frames,
+      checksum: 0,
+    }
+  }
+
+  fn present<R: Region>(&!self, rgb: Slice<u32, R>, width: i32, height: i32) {
+    self.frames = self.frames + 1
+    var sum: u64 = 0
+    var i: usize = 0
+    let n = rgb.len()
+    while i < n {
+      sum = sum + (rgb.get(i) as u64)
+      i = i + 17
+    }
+    self.checksum = sum
+  }
+
+  fn is_open(&self) -> bool {
+    return self.frames < self.max_frames
+  }
+
+  fn frames_presented(&self) -> i32 {
+    return self.frames
+  }
+
+  fn last_checksum(&self) -> u64 {
+    return self.checksum
+  }
+}
+
+struct ScriptedInput : Input {
+  step: i32,
+  demo_mode: bool,
+
+  fn new() -> ScriptedInput {
+    return ScriptedInput { step: 0, demo_mode: false }
+  }
+
+  fn demo() -> ScriptedInput {
+    return ScriptedInput { step: 0, demo_mode: true }
+  }
+
+  fn poll(&!self) -> InputState {
+    let t = self.step
+    self.step = self.step + 1
+    var inp = empty_input()
+    if !self.demo_mode {
+      return inp
+    }
+    // 0..25: TITLEPIC, 26: dismiss title into E1M1 Hangar
+    if t == 26 {
+      inp.any_key = true
+      return inp
+    }
+    if t < 26 {
+      return inp
+    }
+    // 27..45: walk into the center of the blue carpet between the pillars
+    if t >= 27 && t < 45 {
+      inp.forward = true
+    }
+    // 45..67: turn right (~77 deg) to aim straight at the green explosive barrel
+    if t >= 45 && t < 67 {
+      inp.turn_right = true
+    }
+    // 67..102: fire pistol shots to detonate the barrel in full view
+    if t >= 67 && t < 102 {
+      inp.fire = (t == 68 || t == 82 || t == 96)
+    }
+    // 102..150: turn left (~168 deg) to face straight West up the armor staircase
+    if t >= 102 && t < 150 {
+      inp.turn_left = true
+    }
+    // 150..216: sprint West up the stairs through the armor room onto the Green Armor
+    if t >= 150 && t < 216 {
+      inp.forward = true
+      inp.run = true
+    }
+    // 216..248: pan right (~112 deg) to look across the Hangar & outdoor sky window
+    if t >= 216 && t < 248 {
+      inp.turn_right = true
+    }
+    // 248: toggle automap on for ~1s
+    if t == 248 {
+      inp.automap_toggle = true
+    }
+    // 284: toggle automap back off
+    if t == 284 {
+      inp.automap_toggle = true
+    }
+    // 285..302: turn slightly more right toward the stairs
+    if t >= 285 && t < 302 {
+      inp.turn_right = true
+    }
+    // 302..330: walk back down into the Hangar firing the pistol
+    if t >= 302 && t < 330 {
+      inp.forward = true
+      inp.fire = (t == 306 || t == 320)
+    }
+    return inp
+  }
+}
+
+struct FakeClock : Clock {
+  now: u64,
+
+  fn new() -> FakeClock {
+    return FakeClock { now: 0 }
+  }
+
+  fn now_ms(&self) -> u64 {
+    return self.now
+  }
+
+  fn sleep_ms(&!self, ms: u64) {
+    self.now = self.now + ms
+  }
+}
