@@ -2,9 +2,9 @@
 
 A clean, modular DOOM implementation written in pure [Hermit](https://github.com/penberg/hermit) (zero custom C shims).
 
-<video src=".github/assets/demo.mp4" controls autoplay loop muted width="640"></video>
+![Hermit DOOM demo](.github/assets/demo.gif)
 
-*(Direct link: [demo.mp4](.github/assets/demo.mp4))*
+*(Full 35 FPS video: [demo.mp4](.github/assets/demo.mp4))*
 
 ## Features
 
