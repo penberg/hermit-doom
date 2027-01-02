@@ -66,6 +66,9 @@ fn read_patch_header<R: Region>(data: Slice<u8, R>) -> PatchHeader {
 }
 
 // Blit a single DOOM column-post patch onto a column-major texture buffer.
+// Matches DOOM's `R_GenerateLookup` / `R_DrawColumnInCache` (r_data.c):
+// columns covered by only one patch ignore `origin_y` (direct lump lookup),
+// and multi-patch columns clamp negative `origin_y + topdelta` to 0.
 fn composite_patch<R: Region>(
   patch: Slice<u8, R>,
   origin_x: i32,
@@ -73,6 +76,7 @@ fn composite_patch<R: Region>(
   tex_w: i32,
   tex_h: i32,
   base_off: usize,
+  col_patches: Ref<Vec<u16, SystemAllocator>>,
   pixels: Mut<Vec<u8, SystemAllocator>>,
   opaque: Mut<Vec<u8, SystemAllocator>>
 ) {
@@ -87,6 +91,10 @@ fn composite_patch<R: Region>(
   while col < pw {
     let dest_x = origin_x + col;
     if dest_x >= 0 && dest_x < tex_w {
+      var eff_oy = origin_y;
+      if col_patches.get(dest_x as usize) == 1 {
+        eff_oy = 0;
+      }
       let col_off_i32 = read_i32_le(patch, 8 + (col as usize) * 4);
       if col_off_i32 >= 0 && (col_off_i32 as usize) < patch.len() {
         var pos: usize = col_off_i32 as usize;
@@ -104,14 +112,21 @@ fn composite_patch<R: Region>(
           if src_base + (length as usize) + 1 > patch.len() {
             break;
           }
+          var position = eff_oy + (topdelta as i32);
+          var count = length;
+          if position < 0 {
+            count = count + position;
+            position = 0;
+          }
+          if position + count > tex_h {
+            count = tex_h - position;
+          }
           var row: i32 = 0;
-          while row < length {
-            let dest_y = origin_y + (topdelta as i32) + row;
-            if dest_y >= 0 && dest_y < tex_h {
-              let idx = base_off + (dest_x as usize) * (tex_h as usize) + (dest_y as usize);
-              pixels.set(idx, patch.get(src_base + (row as usize)));
-              opaque.set(idx, 1);
-            }
+          while row < count {
+            let dest_y = position + row;
+            let idx = base_off + (dest_x as usize) * (tex_h as usize) + (dest_y as usize);
+            pixels.set(idx, patch.get(src_base + (row as usize)));
+            opaque.set(idx, 1);
             row = row + 1;
           }
           pos = src_base + (length as usize) + 1;
@@ -161,11 +176,45 @@ fn load_texture_lump(
 
       let base_off = tex_pixels.len();
       var area: usize = 0;
+      var col_w: usize = 0;
       if width > 0 && height > 0 {
         area = (width as usize) * (height as usize);
+        col_w = width as usize;
       }
       assert(tex_pixels.resize(base_off + area, 0));
       assert(tex_opaque.resize(base_off + area, 0));
+
+      var col_patches: Vec<u16, SystemAllocator> = Vec.new(SystemAllocator.new());
+      assert(col_patches.resize(col_w, 0));
+
+      var pc: i32 = 0;
+      while pc < patch_count {
+        let poff = toff + 22 + (pc as usize) * 10;
+        if poff + 10 > data.len() {
+          break;
+        }
+        let ox = read_i16_le(data, poff) as i32;
+        let pidx = read_i16_le(data, poff + 4) as i32;
+        if pidx >= 0 && (pidx as usize) < pnames.len() {
+          let pl_idx = pnames.get(pidx as usize);
+          if pl_idx >= 0 {
+            let patch_bytes = w.lump_slice(pl_idx as usize);
+            if patch_bytes.len() >= 2 {
+              let pw = read_i16_le(patch_bytes, 0) as i32;
+              var cx = ox;
+              if cx < 0 { cx = 0; }
+              var cx_end = ox + pw;
+              if cx_end > width { cx_end = width; }
+              while cx < cx_end {
+                let xu = cx as usize;
+                col_patches.set(xu, col_patches.get(xu) + 1);
+                cx = cx + 1;
+              }
+            }
+          }
+        }
+        pc = pc + 1;
+      }
 
       var p: i32 = 0;
       while p < patch_count {
@@ -180,11 +229,13 @@ fn load_texture_lump(
           let pl_idx = pnames.get(pidx as usize);
           if pl_idx >= 0 {
             let patch_bytes = w.lump_slice(pl_idx as usize);
-            composite_patch(patch_bytes, ox, oy, width, height, base_off, tex_pixels, tex_opaque);
+            composite_patch(patch_bytes, ox, oy, width, height, base_off, &col_patches, tex_pixels, tex_opaque);
           }
         }
         p = p + 1;
       }
+
+      Vec.free(col_patches);
 
       assert(textures.push(WallTexture {
         name: name,

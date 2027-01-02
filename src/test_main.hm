@@ -73,7 +73,15 @@ fn test_wad_and_e1m1_render() uses Fs {
 
       let tex = Textures.load(&wad);
       assert(tex.sky_flat_id() >= 0);
-      assert(tex.sky_tex_id() >= 0);
+      let sky_id = tex.sky_tex_id();
+      assert(sky_id >= 0);
+      let sky_info = tex.texture_info(sky_id);
+      assert(sky_info.width == 256);
+      assert(sky_info.height == 128);
+      // SKY1 has patch origin_y = -8 in DOOM1.WAD; single-patch columns ignore
+      // origin_y in DOOM's R_GenerateLookup so bottom rows must remain opaque.
+      assert(tex.texture_opaque(sky_id, 0, 127));
+      assert(tex.texture_opaque(sky_id, 128, 127));
       assert(tex.stbar_lump() >= 0);
       assert(tex.find_texture(lump_name_from_slice("STARTAN3")) >= 0);
 

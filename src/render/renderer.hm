@@ -26,6 +26,9 @@ const CENTER_Y: i32 = 84;
 const PROJ_DIST: i32 = 160;
 // Near clip distance: 4 map units (4 * 65536)
 const NEAR_CLIP: i32 = 262144;
+// DOOM sky mapping constants (r_sky.h / r_sky.c)
+const ANGLETOSKYSHIFT: u32 = 22;
+const SKY_TEXTURE_MID: i32 = 100;
 
 struct CameraView : Free {
   x: i32,
@@ -145,6 +148,7 @@ struct Renderer : Linear {
   masked_segs: Vec<MaskedSeg, SystemAllocator>,
   proj_sprites: Vec<ProjectedSprite, SystemAllocator>,
   seen_lines: Vec<u8, SystemAllocator>,
+  xtoviewangle: Vec<u32, SystemAllocator>,
   open_cols: i32,
 
   fn new() -> Renderer {
@@ -156,6 +160,7 @@ struct Renderer : Linear {
     var masked_segs: Vec<MaskedSeg, SystemAllocator> = Vec.new(SystemAllocator.new());
     var proj_sprites: Vec<ProjectedSprite, SystemAllocator> = Vec.new(SystemAllocator.new());
     let seen_lines: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+    let xtoviewangle: Vec<u32, SystemAllocator> = Vec.new(SystemAllocator.new());
 
     assert(ceil_clip.resize(SCREEN_W as usize, 0));
     assert(floor_clip.resize(SCREEN_W as usize, VIEW_H));
@@ -172,6 +177,7 @@ struct Renderer : Linear {
       masked_segs: masked_segs,
       proj_sprites: proj_sprites,
       seen_lines: seen_lines,
+      xtoviewangle: xtoviewangle,
       open_cols: SCREEN_W,
     };
   }
@@ -209,12 +215,14 @@ struct Renderer : Linear {
     if sky_id < 0 || y0 >= y1 {
       return;
     }
-    // Map horizontal screen column + player yaw onto 256-wide SKY1 wrap.
-    let col_ang: u32 = ((CENTER_X - x) * 16777216 / 160) as u32;
-    let sky_u: i32 = (((cam.angle + col_ang) >> 22) & 255) as i32;
+    // Match DOOM's R_DrawPlanes / R_DrawColumn sky mapping (r_plane.c, r_sky.c, r_draw.c):
+    //   angle = (viewangle + xtoviewangle[x]) >> ANGLETOSKYSHIFT
+    //   row   = (skytexturemid + (y - centery)) & 127  (1:1 vertical scale at 320px width)
+    let col_ang = self.xtoviewangle.get(x as usize);
+    let sky_u: i32 = (((cam.angle + col_ang) >> ANGLETOSKYSHIFT) & 255) as i32;
     var y = y0;
     while y < y1 {
-      let sky_v = (y * 128) / VIEW_H;
+      let sky_v = (SKY_TEXTURE_MID + (y - CENTER_Y)) & 127;
       let px = tex.texture_pixel(sky_id, sky_u, sky_v);
       fb.set_pixel(x, y, px);
       y = y + 1;
@@ -529,7 +537,14 @@ struct Renderer : Linear {
       let depth: i32 = depth64 as i32;
       let tex_u: i32 = (tex_u64 >> 16) as i32;
 
-      let y_top_raw: i64 = (CENTER_Y as i64) - (((p.fsec.ceiling_height - cam.z) as i64) * (PROJ_DIST as i64)) / depth64;
+      // DOOM outdoor sky hack (r_segs.c): when both front and back ceilings are sky,
+      // align the front ceiling projection with the back ceiling and omit upper walls.
+      var eff_ceil_z = p.fsec.ceiling_height;
+      if p.has_back && p.front_sky && p.back_sky {
+        eff_ceil_z = p.bsec.ceiling_height;
+      }
+
+      let y_top_raw: i64 = (CENTER_Y as i64) - (((eff_ceil_z - cam.z) as i64) * (PROJ_DIST as i64)) / depth64;
       let y_bot_raw: i64 = (CENTER_Y as i64) - (((p.fsec.floor_height - cam.z) as i64) * (PROJ_DIST as i64)) / depth64;
       let y_top = fixed_clamp(y_top_raw as i32, c_top, c_bot);
       let y_bot = fixed_clamp(y_bot_raw as i32, c_top, c_bot);
@@ -567,14 +582,10 @@ struct Renderer : Linear {
         var new_top = y_top;
         var new_bot = y_bot;
 
-        if p.bsec.ceiling_height < p.fsec.ceiling_height {
+        if p.bsec.ceiling_height < eff_ceil_z {
           let by_top_raw: i64 = (CENTER_Y as i64) - (((p.bsec.ceiling_height - cam.z) as i64) * (PROJ_DIST as i64)) / depth64;
           let by_top = fixed_clamp(by_top_raw as i32, c_top, c_bot);
-          if p.front_sky && p.back_sky {
-            if by_top > y_top {
-              self.draw_sky_column(fb, tex, cam, x, y_top, by_top);
-            }
-          } else if by_top > y_top {
+          if by_top > y_top {
             self.draw_wall_column(fb, tex, x, y_top, by_top, p.fside.top_tex, tex_u, p.top_origin_z, cam.z, depth, cmap);
           }
           if by_top > new_top {
@@ -933,6 +944,16 @@ struct Renderer : Linear {
       self.seen_lines.clear();
       assert(self.seen_lines.resize(lvl.linedef_count(), 0));
     }
+    if self.xtoviewangle.len() != (SCREEN_W as usize) {
+      self.xtoviewangle.clear();
+      assert(self.xtoviewangle.reserve(SCREEN_W as usize));
+      var sx: i32 = 0;
+      while sx < SCREEN_W {
+        let ang = trig.point_to_angle(PROJ_DIST << 16, (CENTER_X - sx) << 16);
+        assert(self.xtoviewangle.push(ang));
+        sx = sx + 1;
+      }
+    }
     if cam.show_title {
       fb.clear(0);
       fb.draw_patch(wad, tex.titlepic_lump(), 0, 0, false);
@@ -993,7 +1014,7 @@ struct Renderer : Linear {
 
   fn free(r: Renderer) {
     match r {
-      Renderer { ceil_clip, floor_clip, solid_col, depth_buf, bsp_stack, masked_segs, proj_sprites, seen_lines, .. } => {
+      Renderer { ceil_clip, floor_clip, solid_col, depth_buf, bsp_stack, masked_segs, proj_sprites, seen_lines, xtoviewangle, .. } => {
         Vec.free(ceil_clip);
         Vec.free(floor_clip);
         Vec.free(solid_col);
@@ -1002,6 +1023,7 @@ struct Renderer : Linear {
         Vec.free(masked_segs);
         Vec.free(proj_sprites);
         Vec.free(seen_lines);
+        Vec.free(xtoviewangle);
       }
     }
   }
