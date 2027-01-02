@@ -1,11 +1,11 @@
 //! Circle-vs-linedef collision, smooth wall sliding, line-of-sight checks,
 //! and hitscan raycasting.
 
-import std.alloc
-import std.vec
-import math.fixed
-import level.level
-import game.actors
+import std.alloc;
+import std.vec;
+import math.fixed;
+import level.level;
+import game.actors;
 
 export {
   STEP_HEIGHT,
@@ -18,7 +18,7 @@ export {
   find_usable_linedef,
 }
 
-const STEP_HEIGHT: i32 = 1572864 // 24 * FRACUNIT
+const STEP_HEIGHT: i32 = 1572864; // 24 * FRACUNIT
 
 struct MoveResult : Free {
   x: i32,
@@ -40,31 +40,31 @@ struct RayHit : Free {
 
 // Squared distance in map-unit integers from point (px, py) to segment (ax, ay)-(bx, by).
 fn dist_sq_point_to_seg(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
-  let vx = bx - ax
-  let vy = by - ay
-  let wx = px - ax
-  let wy = py - ay
-  let len_sq = vx * vx + vy * vy
+  let vx = bx - ax;
+  let vy = by - ay;
+  let wx = px - ax;
+  let wy = py - ay;
+  let len_sq = vx * vx + vy * vy;
   if len_sq == 0 {
-    return wx * wx + wy * wy
+    return wx * wx + wy * wy;
   }
-  let dot = wx * vx + wy * vy
+  let dot = wx * vx + wy * vy;
   if dot <= 0 {
-    return wx * wx + wy * wy
+    return wx * wx + wy * wy;
   }
   if dot >= len_sq {
-    let dx = px - bx
-    let dy = py - by
-    return dx * dx + dy * dy
+    let dx = px - bx;
+    let dy = py - by;
+    return dx * dx + dy * dy;
   }
   // Closest point = A + (dot / len_sq) * (B - A)
   // Scale by 256 for sub-unit precision without overflow.
-  let t256 = (dot * 256) / len_sq
-  let cx256 = ax * 256 + vx * t256
-  let cy256 = ay * 256 + vy * t256
-  let dx = (px * 256 - cx256) / 256
-  let dy = (py * 256 - cy256) / 256
-  return dx * dx + dy * dy
+  let t256 = (dot * 256) / len_sq;
+  let cx256 = ax * 256 + vx * t256;
+  let cy256 = ay * 256 + vy * t256;
+  let dx = (px * 256 - cx256) / 256;
+  let dy = (py * 256 - cy256) / 256;
+  return dx * dx + dy * dy;
 }
 
 fn seg_side_i64(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> r: i64
@@ -77,23 +77,23 @@ fn seg_side_i64(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> r: i64
   ensures !(px == ax && py == ay) || r == 0
   ensures !(px == bx && py == by) || r == 0
 {
-  return (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+  return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
 }
 
 fn min_i64(a: i64, b: i64) -> r: i64
   ensures r <= a && r <= b
   ensures r == a || r == b
 {
-  if a < b { return a }
-  return b
+  if a < b { return a; }
+  return b;
 }
 
 fn max_i64(a: i64, b: i64) -> r: i64
   ensures r >= a && r >= b
   ensures r == a || r == b
 {
-  if a > b { return a }
-  return b
+  if a > b { return a; }
+  return b;
 }
 
 fn segments_intersect(
@@ -106,26 +106,26 @@ fn segments_intersect(
   requires q2x >= -65536 && q2x <= 65536 && q2y >= -65536 && q2y <= 65536
   ensures !(p1x == q1x && p1y == q1y && p2x == q2x && p2y == q2y) || hit
 {
-  let d1 = seg_side_i64(q1x, q1y, p1x, p1y, p2x, p2y)
-  let d2 = seg_side_i64(q2x, q2y, p1x, p1y, p2x, p2y)
+  let d1 = seg_side_i64(q1x, q1y, p1x, p1y, p2x, p2y);
+  let d2 = seg_side_i64(q2x, q2y, p1x, p1y, p2x, p2y);
   if (d1 > 0 && d2 > 0) || (d1 < 0 && d2 < 0) {
-    return false
+    return false;
   }
-  let d3 = seg_side_i64(p1x, p1y, q1x, q1y, q2x, q2y)
-  let d4 = seg_side_i64(p2x, p2y, q1x, q1y, q2x, q2y)
+  let d3 = seg_side_i64(p1x, p1y, q1x, q1y, q2x, q2y);
+  let d4 = seg_side_i64(p2x, p2y, q1x, q1y, q2x, q2y);
   if (d3 > 0 && d4 > 0) || (d3 < 0 && d4 < 0) {
-    return false
+    return false;
   }
   if d1 == 0 && d2 == 0 {
-    let x_overlap = max_i64(min_i64(p1x, p2x), min_i64(q1x, q2x)) <= min_i64(max_i64(p1x, p2x), max_i64(q1x, q2x))
-    let y_overlap = max_i64(min_i64(p1y, p2y), min_i64(q1y, q2y)) <= min_i64(max_i64(p1y, p2y), max_i64(q1y, q2y))
-    return x_overlap && y_overlap
+    let x_overlap = max_i64(min_i64(p1x, p2x), min_i64(q1x, q2x)) <= min_i64(max_i64(p1x, p2x), max_i64(q1x, q2x));
+    let y_overlap = max_i64(min_i64(p1y, p2y), min_i64(q1y, q2y)) <= min_i64(max_i64(p1y, p2y), max_i64(q1y, q2y));
+    return x_overlap && y_overlap;
   }
-  return true
+  return true;
 }
 
 fn try_move_circle(
-  lvl: &Level,
+  lvl: Ref<Level>,
   old_x: i32,
   old_y: i32,
   new_x: i32,
@@ -135,83 +135,83 @@ fn try_move_circle(
   cur_z: i32,
   is_monster: bool
 ) -> MoveResult {
-  let sec_idx = lvl.sector_at(new_x, new_y)
-  let sec = lvl.sector(sec_idx as usize)
-  var max_floor = sec.floor_height
-  var min_ceil = sec.ceiling_height
-  var crossed: i32 = -1
+  let sec_idx = lvl.sector_at(new_x, new_y);
+  let sec = lvl.sector(sec_idx as usize);
+  var max_floor = sec.floor_height;
+  var min_ceil = sec.ceiling_height;
+  var crossed: i32 = -1;
 
-  let px: i64 = (new_x >> 16) as i64
-  let py: i64 = (new_y >> 16) as i64
-  let ox: i64 = (old_x >> 16) as i64
-  let oy: i64 = (old_y >> 16) as i64
-  let r_units: i64 = (radius >> 16) as i64
-  let r_sq: i64 = r_units * r_units
+  let px: i64 = (new_x >> 16) as i64;
+  let py: i64 = (new_y >> 16) as i64;
+  let ox: i64 = (old_x >> 16) as i64;
+  let oy: i64 = (old_y >> 16) as i64;
+  let r_units: i64 = (radius >> 16) as i64;
+  let r_sq: i64 = r_units * r_units;
 
-  var i: usize = 0
-  let n = lvl.linedef_count()
+  var i: usize = 0;
+  let n = lvl.linedef_count();
   while i < n {
-    let ld = lvl.linedef(i)
-    let v1 = lvl.vertex(ld.v1 as usize)
-    let v2 = lvl.vertex(ld.v2 as usize)
-    let ax: i64 = (v1.x >> 16) as i64
-    let ay: i64 = (v1.y >> 16) as i64
-    let bx: i64 = (v2.x >> 16) as i64
-    let by: i64 = (v2.y >> 16) as i64
+    let ld = lvl.linedef(i);
+    let v1 = lvl.vertex(ld.v1 as usize);
+    let v2 = lvl.vertex(ld.v2 as usize);
+    let ax: i64 = (v1.x >> 16) as i64;
+    let ay: i64 = (v1.y >> 16) as i64;
+    let bx: i64 = (v2.x >> 16) as i64;
+    let by: i64 = (v2.y >> 16) as i64;
 
     // Fast AABB reject
-    var min_x = ax
-    var max_x = bx
-    if bx < ax { min_x = bx; max_x = ax }
-    var min_y = ay
-    var max_y = by
-    if by < ay { min_y = by; max_y = ay }
+    var min_x = ax;
+    var max_x = bx;
+    if bx < ax { min_x = bx; max_x = ax; }
+    var min_y = ay;
+    var max_y = by;
+    if by < ay { min_y = by; max_y = ay; }
 
     if px + r_units >= min_x && px - r_units <= max_x && py + r_units >= min_y && py - r_units <= max_y {
-      let dsq = dist_sq_point_to_seg(px, py, ax, ay, bx, by)
+      let dsq = dist_sq_point_to_seg(px, py, ax, ay, bx, by);
       if dsq < r_sq {
         // Check if this linedef blocks movement
         if ld.back_sector < 0 || (ld.flags & ML_BLOCKING) != 0 {
           return MoveResult {
             x: old_x, y: old_y, floor_z: cur_z, ceiling_z: min_ceil,
             blocked: true, crossed_line: -1,
-          }
+          };
         }
         if is_monster && (ld.flags & ML_BLOCKMONSTERS) != 0 {
           return MoveResult {
             x: old_x, y: old_y, floor_z: cur_z, ceiling_z: min_ceil,
             blocked: true, crossed_line: -1,
-          }
+          };
         }
-        let fs = lvl.sector(ld.front_sector as usize)
-        let bs = lvl.sector(ld.back_sector as usize)
-        let open_top = fixed_min(fs.ceiling_height, bs.ceiling_height)
-        let open_bot = fixed_max(fs.floor_height, bs.floor_height)
+        let fs = lvl.sector(ld.front_sector as usize);
+        let bs = lvl.sector(ld.back_sector as usize);
+        let open_top = fixed_min(fs.ceiling_height, bs.ceiling_height);
+        let open_bot = fixed_max(fs.floor_height, bs.floor_height);
         if open_top - open_bot < height || open_bot - cur_z > STEP_HEIGHT || open_top - cur_z < height {
           return MoveResult {
             x: old_x, y: old_y, floor_z: cur_z, ceiling_z: min_ceil,
             blocked: true, crossed_line: -1,
-          }
+          };
         }
-        if open_bot > max_floor { max_floor = open_bot }
-        if open_top < min_ceil { min_ceil = open_top }
+        if open_bot > max_floor { max_floor = open_bot; }
+        if open_top < min_ceil { min_ceil = open_top; }
       }
     }
 
     // Track walk-over special trigger crossing
     if !is_monster && ld.special > 0 && crossed < 0 {
       if segments_intersect(ox, oy, px, py, ax, ay, bx, by) {
-        crossed = i as i32
+        crossed = i as i32;
       }
     }
-    i = i + 1
+    i = i + 1;
   }
 
   if max_floor - cur_z > STEP_HEIGHT || min_ceil - max_floor < height {
     return MoveResult {
       x: old_x, y: old_y, floor_z: cur_z, ceiling_z: min_ceil,
       blocked: true, crossed_line: -1,
-    }
+    };
   }
 
   return MoveResult {
@@ -221,12 +221,12 @@ fn try_move_circle(
     ceiling_z: min_ceil,
     blocked: false,
     crossed_line: crossed,
-  }
+  };
 }
 
 /// Move with smooth wall sliding (tries full move, then X-only, then Y-only).
 fn slide_move_circle(
-  lvl: &Level,
+  lvl: Ref<Level>,
   old_x: i32,
   old_y: i32,
   dx: i32,
@@ -236,24 +236,24 @@ fn slide_move_circle(
   cur_z: i32,
   is_monster: bool
 ) -> MoveResult {
-  let full = try_move_circle(lvl, old_x, old_y, old_x + dx, old_y + dy, radius, height, cur_z, is_monster)
+  let full = try_move_circle(lvl, old_x, old_y, old_x + dx, old_y + dy, radius, height, cur_z, is_monster);
   if !full.blocked {
-    return full
+    return full;
   }
-  let sx = try_move_circle(lvl, old_x, old_y, old_x + dx, old_y, radius, height, cur_z, is_monster)
+  let sx = try_move_circle(lvl, old_x, old_y, old_x + dx, old_y, radius, height, cur_z, is_monster);
   if !sx.blocked {
-    return sx
+    return sx;
   }
-  let sy = try_move_circle(lvl, old_x, old_y, old_x, old_y + dy, radius, height, cur_z, is_monster)
+  let sy = try_move_circle(lvl, old_x, old_y, old_x, old_y + dy, radius, height, cur_z, is_monster);
   if !sy.blocked {
-    return sy
+    return sy;
   }
-  return full
+  return full;
 }
 
 /// True 3D line-of-sight check matching DOOM's `P_CheckSight` vertical slope narrowing.
 fn has_line_of_sight(
-  lvl: &Level,
+  lvl: Ref<Level>,
   x1: i32,
   y1: i32,
   z1: i32,
@@ -262,65 +262,65 @@ fn has_line_of_sight(
   z2_bot: i32,
   z2_top: i32
 ) -> bool {
-  let p1x: i64 = (x1 >> 16) as i64
-  let p1y: i64 = (y1 >> 16) as i64
-  let p2x: i64 = (x2 >> 16) as i64
-  let p2y: i64 = (y2 >> 16) as i64
-  let rdx = p2x - p1x
-  let rdy = p2y - p1y
+  let p1x: i64 = (x1 >> 16) as i64;
+  let p1y: i64 = (y1 >> 16) as i64;
+  let p2x: i64 = (x2 >> 16) as i64;
+  let p2y: i64 = (y2 >> 16) as i64;
+  let rdx = p2x - p1x;
+  let rdy = p2y - p1y;
 
-  var top_slope: i64 = (z2_top - z1) as i64
-  var bot_slope: i64 = (z2_bot - z1) as i64
+  var top_slope: i64 = (z2_top - z1) as i64;
+  var bot_slope: i64 = (z2_bot - z1) as i64;
 
-  var i: usize = 0
-  let n = lvl.linedef_count()
+  var i: usize = 0;
+  let n = lvl.linedef_count();
   while i < n {
-    let ld = lvl.linedef(i)
-    let v1 = lvl.vertex(ld.v1 as usize)
-    let v2 = lvl.vertex(ld.v2 as usize)
-    let q1x: i64 = (v1.x >> 16) as i64
-    let q1y: i64 = (v1.y >> 16) as i64
-    let q2x: i64 = (v2.x >> 16) as i64
-    let q2y: i64 = (v2.y >> 16) as i64
+    let ld = lvl.linedef(i);
+    let v1 = lvl.vertex(ld.v1 as usize);
+    let v2 = lvl.vertex(ld.v2 as usize);
+    let q1x: i64 = (v1.x >> 16) as i64;
+    let q1y: i64 = (v1.y >> 16) as i64;
+    let q2x: i64 = (v2.x >> 16) as i64;
+    let q2y: i64 = (v2.y >> 16) as i64;
 
     if segments_intersect(p1x, p1y, p2x, p2y, q1x, q1y, q2x, q2y) {
       if ld.back_sector < 0 {
-        return false
+        return false;
       }
-      let fs = lvl.sector(ld.front_sector as usize)
-      let bs = lvl.sector(ld.back_sector as usize)
-      let open_top = fixed_min(fs.ceiling_height, bs.ceiling_height)
-      let open_bot = fixed_max(fs.floor_height, bs.floor_height)
+      let fs = lvl.sector(ld.front_sector as usize);
+      let bs = lvl.sector(ld.back_sector as usize);
+      let open_top = fixed_min(fs.ceiling_height, bs.ceiling_height);
+      let open_bot = fixed_max(fs.floor_height, bs.floor_height);
       if open_top <= open_bot {
-        return false
+        return false;
       }
       // Compute intersection fraction t in Q16 along (p1 -> p2) and narrow 3D vertical cone.
-      let sdx = q2x - q1x
-      let sdy = q2y - q1y
-      let den = rdx * sdy - rdy * sdx
+      let sdx = q2x - q1x;
+      let sdy = q2y - q1y;
+      let den = rdx * sdy - rdy * sdx;
       if den != 0 {
-        let num = (q1x - p1x) * sdy - (q1y - p1y) * sdx
-        let t_q16 = (num << 16) / den
+        let num = (q1x - p1x) * sdy - (q1y - p1y) * sdx;
+        let t_q16 = (num << 16) / den;
         if t_q16 > 0 && t_q16 < 65536 {
-          let s_top = (((open_top - z1) as i64) << 16) / t_q16
-          let s_bot = (((open_bot - z1) as i64) << 16) / t_q16
-          if s_top < top_slope { top_slope = s_top }
-          if s_bot > bot_slope { bot_slope = s_bot }
+          let s_top = (((open_top - z1) as i64) << 16) / t_q16;
+          let s_bot = (((open_bot - z1) as i64) << 16) / t_q16;
+          if s_top < top_slope { top_slope = s_top; }
+          if s_bot > bot_slope { bot_slope = s_bot; }
           if top_slope <= bot_slope {
-            return false
+            return false;
           }
         }
       }
     }
-    i = i + 1
+    i = i + 1;
   }
-  return true
+  return true;
 }
 
 /// Cast a hitscan weapon ray against walls and shootable actors.
 fn cast_hitscan(
-  lvl: &Level,
-  actors: &Vec<Actor, SystemAllocator>,
+  lvl: Ref<Level>,
+  actors: Ref<Vec<Actor, SystemAllocator>>,
   ox: i32,
   oy: i32,
   oz: i32,
@@ -336,129 +336,129 @@ fn cast_hitscan(
     x: ox + fixed_mul(dir_x, fixed_from_int(max_units)),
     y: oy + fixed_mul(dir_y, fixed_from_int(max_units)),
     z: oz,
-  }
+  };
 
-  let p1x: i64 = (ox >> 16) as i64
-  let p1y: i64 = (oy >> 16) as i64
-  let end_x = ox + dir_x * max_units
-  let end_y = oy + dir_y * max_units
-  let p2x: i64 = (end_x >> 16) as i64
-  let p2y: i64 = (end_y >> 16) as i64
+  let p1x: i64 = (ox >> 16) as i64;
+  let p1y: i64 = (oy >> 16) as i64;
+  let end_x = ox + dir_x * max_units;
+  let end_y = oy + dir_y * max_units;
+  let p2x: i64 = (end_x >> 16) as i64;
+  let p2y: i64 = (end_y >> 16) as i64;
 
   // 1. Find closest blocking wall intersection
-  var best_wall_t: i64 = 65536
-  var i: usize = 0
-  let n = lvl.linedef_count()
+  var best_wall_t: i64 = 65536;
+  var i: usize = 0;
+  let n = lvl.linedef_count();
   while i < n {
-    let ld = lvl.linedef(i)
-    var blocks = ld.back_sector < 0
+    let ld = lvl.linedef(i);
+    var blocks = ld.back_sector < 0;
     if !blocks {
-      let fs = lvl.sector(ld.front_sector as usize)
-      let bs = lvl.sector(ld.back_sector as usize)
+      let fs = lvl.sector(ld.front_sector as usize);
+      let bs = lvl.sector(ld.back_sector as usize);
       if fixed_min(fs.ceiling_height, bs.ceiling_height) <= fixed_max(fs.floor_height, bs.floor_height) {
-        blocks = true
+        blocks = true;
       }
     }
     if blocks {
-      let v1 = lvl.vertex(ld.v1 as usize)
-      let v2 = lvl.vertex(ld.v2 as usize)
-      let q1x: i64 = (v1.x >> 16) as i64
-      let q1y: i64 = (v1.y >> 16) as i64
-      let q2x: i64 = (v2.x >> 16) as i64
-      let q2y: i64 = (v2.y >> 16) as i64
+      let v1 = lvl.vertex(ld.v1 as usize);
+      let v2 = lvl.vertex(ld.v2 as usize);
+      let q1x: i64 = (v1.x >> 16) as i64;
+      let q1y: i64 = (v1.y >> 16) as i64;
+      let q2x: i64 = (v2.x >> 16) as i64;
+      let q2y: i64 = (v2.y >> 16) as i64;
       if segments_intersect(p1x, p1y, p2x, p2y, q1x, q1y, q2x, q2y) {
-        let rdx = p2x - p1x
-        let rdy = p2y - p1y
-        let sdx = q2x - q1x
-        let sdy = q2y - q1y
-        let den = rdx * sdy - rdy * sdx
+        let rdx = p2x - p1x;
+        let rdy = p2y - p1y;
+        let sdx = q2x - q1x;
+        let sdy = q2y - q1y;
+        let den = rdx * sdy - rdy * sdx;
         if den != 0 {
-          let num = (q1x - p1x) * sdy - (q1y - p1y) * sdx
-          let t_q16 = (num << 16) / den
+          let num = (q1x - p1x) * sdy - (q1y - p1y) * sdx;
+          let t_q16 = (num << 16) / den;
           if t_q16 >= 0 && t_q16 < best_wall_t {
-            best_wall_t = t_q16
-            best.hit_wall = true
+            best_wall_t = t_q16;
+            best.hit_wall = true;
           }
         }
       }
     }
-    i = i + 1
+    i = i + 1;
   }
 
-  let wall_dist_units: i64 = ((max_units as i64) * best_wall_t) >> 16
-  best.dist = (wall_dist_units << 16) as i32
-  best.x = ox + (((dir_x as i64) * wall_dist_units) as i32)
-  best.y = oy + (((dir_y as i64) * wall_dist_units) as i32)
+  let wall_dist_units: i64 = ((max_units as i64) * best_wall_t) >> 16;
+  best.dist = (wall_dist_units << 16) as i32;
+  best.x = ox + (((dir_x as i64) * wall_dist_units) as i32);
+  best.y = oy + (((dir_y as i64) * wall_dist_units) as i32);
 
   // 2. Check shootable actors closer than `wall_dist_units`
-  let rx: i64 = dir_x as i64
-  let ry: i64 = dir_y as i64
-  var best_actor_dist: i64 = wall_dist_units
-  var ai: usize = 0
+  let rx: i64 = dir_x as i64;
+  let ry: i64 = dir_y as i64;
+  var best_actor_dist: i64 = wall_dist_units;
+  var ai: usize = 0;
   while ai < actors.len() {
-    let a = actors.get(ai)
+    let a = actors.get(ai);
     if a.active && a.alive && a.shootable {
-      let ax: i64 = ((a.x - ox) >> 16) as i64
-      let ay: i64 = ((a.y - oy) >> 16) as i64
-      let proj: i64 = (ax * rx + ay * ry) >> 16
+      let ax: i64 = ((a.x - ox) >> 16) as i64;
+      let ay: i64 = ((a.y - oy) >> 16) as i64;
+      let proj: i64 = (ax * rx + ay * ry) >> 16;
       if proj > 0 && proj < best_actor_dist {
-        let perp: i64 = (ax * ry - ay * rx) >> 16
-        var abs_perp = perp
-        if abs_perp < 0 { abs_perp = 0 - abs_perp }
-        let rad_u: i64 = (a.radius >> 16) as i64 + 6
+        let perp: i64 = (ax * ry - ay * rx) >> 16;
+        var abs_perp = perp;
+        if abs_perp < 0 { abs_perp = 0 - abs_perp; }
+        let rad_u: i64 = (a.radius >> 16) as i64 + 6;
         if abs_perp <= rad_u {
-          best_actor_dist = proj
-          best.hit_actor = ai as i32
-          best.hit_wall = false
-          best.dist = (proj << 16) as i32
-          best.x = a.x
-          best.y = a.y
-          best.z = a.z + (a.height >> 1)
+          best_actor_dist = proj;
+          best.hit_actor = ai as i32;
+          best.hit_wall = false;
+          best.dist = (proj << 16) as i32;
+          best.x = a.x;
+          best.y = a.y;
+          best.z = a.z + (a.height >> 1);
         }
       }
     }
-    ai = ai + 1
+    ai = ai + 1;
   }
 
-  return best
+  return best;
 }
 
 /// Find the closest special-tagged linedef within `reach_units` in front of the player.
-fn find_usable_linedef(lvl: &Level, px: i32, py: i32, dir_x: i32, dir_y: i32, reach_units: i32) -> i32 {
-  let p1x: i64 = (px >> 16) as i64
-  let p1y: i64 = (py >> 16) as i64
-  let p2x: i64 = ((px + dir_x * reach_units) >> 16) as i64
-  let p2y: i64 = ((py + dir_y * reach_units) >> 16) as i64
+fn find_usable_linedef(lvl: Ref<Level>, px: i32, py: i32, dir_x: i32, dir_y: i32, reach_units: i32) -> i32 {
+  let p1x: i64 = (px >> 16) as i64;
+  let p1y: i64 = (py >> 16) as i64;
+  let p2x: i64 = ((px + dir_x * reach_units) >> 16) as i64;
+  let p2y: i64 = ((py + dir_y * reach_units) >> 16) as i64;
 
-  var best: i32 = -1
-  var best_t: i64 = 65537
-  var i: usize = 0
-  let n = lvl.linedef_count()
+  var best: i32 = -1;
+  var best_t: i64 = 65537;
+  var i: usize = 0;
+  let n = lvl.linedef_count();
   while i < n {
-    let ld = lvl.linedef(i)
+    let ld = lvl.linedef(i);
     if ld.special > 0 {
-      let v1 = lvl.vertex(ld.v1 as usize)
-      let v2 = lvl.vertex(ld.v2 as usize)
-      let q1x: i64 = (v1.x >> 16) as i64
-      let q1y: i64 = (v1.y >> 16) as i64
-      let q2x: i64 = (v2.x >> 16) as i64
-      let q2y: i64 = (v2.y >> 16) as i64
+      let v1 = lvl.vertex(ld.v1 as usize);
+      let v2 = lvl.vertex(ld.v2 as usize);
+      let q1x: i64 = (v1.x >> 16) as i64;
+      let q1y: i64 = (v1.y >> 16) as i64;
+      let q2x: i64 = (v2.x >> 16) as i64;
+      let q2y: i64 = (v2.y >> 16) as i64;
       if segments_intersect(p1x, p1y, p2x, p2y, q1x, q1y, q2x, q2y) {
-        let rdx = p2x - p1x
-        let rdy = p2y - p1y
-        let sdx = q2x - q1x
-        let sdy = q2y - q1y
-        let den = rdx * sdy - rdy * sdx
+        let rdx = p2x - p1x;
+        let rdy = p2y - p1y;
+        let sdx = q2x - q1x;
+        let sdy = q2y - q1y;
+        let den = rdx * sdy - rdy * sdx;
         if den != 0 {
-          let t = (((q1x - p1x) * sdy - (q1y - p1y) * sdx) << 16) / den
+          let t = (((q1x - p1x) * sdy - (q1y - p1y) * sdx) << 16) / den;
           if t >= 0 && t < best_t {
-            best_t = t
-            best = i as i32
+            best_t = t;
+            best = i as i32;
           }
         }
       }
     }
-    i = i + 1
+    i = i + 1;
   }
-  return best
+  return best;
 }

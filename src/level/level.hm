@@ -1,12 +1,12 @@
 //! DOOM map geometry loader (`VERTEXES`, `SECTORS`, `SIDEDEFS`, `LINEDEFS`,
 //! `SEGS`, `SSECTORS`, `NODES`, `THINGS`) and BSP spatial queries.
 
-import std.alloc
-import std.vec
-import math.fixed
-import math.trig
-import wad.wad
-import wad.textures
+import std.alloc;
+import std.vec;
+import math.fixed;
+import math.trig;
+import wad.wad;
+import wad.textures;
 
 export {
   NF_SUBSECTOR,
@@ -49,14 +49,14 @@ export {
   Level.free,
 }
 
-const NF_SUBSECTOR: u16 = 0x8000
+const NF_SUBSECTOR: u16 = 0x8000;
 
-const ML_BLOCKING: u16 = 1
-const ML_BLOCKMONSTERS: u16 = 2
-const ML_TWOSIDED: u16 = 4
-const ML_DONTPEGTOP: u16 = 8
-const ML_DONTPEGBOTTOM: u16 = 16
-const ML_SECRET: u16 = 32
+const ML_BLOCKING: u16 = 1;
+const ML_BLOCKMONSTERS: u16 = 2;
+const ML_TWOSIDED: u16 = 4;
+const ML_DONTPEGTOP: u16 = 8;
+const ML_DONTPEGBOTTOM: u16 = 16;
+const ML_SECRET: u16 = 32;
 
 struct Vertex : Free {
   x: i32,
@@ -151,36 +151,36 @@ fn node_point_on_side(node: BspNode, x: i32, y: i32) -> i32 {
   if node.dx == 0 {
     if x <= node.x {
       if node.dy > 0 {
-        return 1
+        return 1;
       }
-      return 0
+      return 0;
     }
     if node.dy < 0 {
-      return 1
+      return 1;
     }
-    return 0
+    return 0;
   }
   if node.dy == 0 {
     if y <= node.y {
       if node.dx < 0 {
-        return 1
+        return 1;
       }
-      return 0
+      return 0;
     }
     if node.dx > 0 {
-      return 1
+      return 1;
     }
-    return 0
+    return 0;
   }
-  let dx: i64 = (x - node.x) as i64
-  let dy: i64 = (y - node.y) as i64
+  let dx: i64 = (x - node.x) as i64;
+  let dy: i64 = (y - node.y) as i64;
   // Exact 64-bit cross product matching DOOM's `R_PointOnSide`.
-  let left: i64 = (node.dy as i64) * dx
-  let right: i64 = dy * (node.dx as i64)
+  let left: i64 = (node.dy as i64) * dx;
+  let right: i64 = dy * (node.dx as i64);
   if right < left {
-    return 0
+    return 0;
   }
-  return 1
+  return 1;
 }
 
 /// Complete loaded DOOM map geometry owning all its heap arrays.
@@ -194,57 +194,57 @@ struct Level : Linear {
   nodes: Vec<BspNode, SystemAllocator>,
   things: Vec<MapThing, SystemAllocator>,
 
-  fn load(wad: &Wad, tex: &Textures, map_name: LumpName) -> LevelLoadResult {
-    let map_idx = wad.find_lump(map_name)
+  fn load(wad: Ref<Wad>, tex: Ref<Textures>, map_name: LumpName) -> LevelLoadResult {
+    let map_idx = wad.find_lump(map_name);
     if map_idx < 0 {
-      return LevelLoadResult.Err { code: 1 }
+      return LevelLoadResult.Err { code: 1 };
     }
-    let start = (map_idx as usize) + 1
-    let things_lump = wad.find_lump_after(lump_name_from_slice("THINGS"), start)
-    let linedefs_lump = wad.find_lump_after(lump_name_from_slice("LINEDEFS"), start)
-    let sidedefs_lump = wad.find_lump_after(lump_name_from_slice("SIDEDEFS"), start)
-    let vertexes_lump = wad.find_lump_after(lump_name_from_slice("VERTEXES"), start)
-    let segs_lump = wad.find_lump_after(lump_name_from_slice("SEGS"), start)
-    let ssectors_lump = wad.find_lump_after(lump_name_from_slice("SSECTORS"), start)
-    let nodes_lump = wad.find_lump_after(lump_name_from_slice("NODES"), start)
-    let sectors_lump = wad.find_lump_after(lump_name_from_slice("SECTORS"), start)
+    let start = (map_idx as usize) + 1;
+    let things_lump = wad.find_lump_after(lump_name_from_slice("THINGS"), start);
+    let linedefs_lump = wad.find_lump_after(lump_name_from_slice("LINEDEFS"), start);
+    let sidedefs_lump = wad.find_lump_after(lump_name_from_slice("SIDEDEFS"), start);
+    let vertexes_lump = wad.find_lump_after(lump_name_from_slice("VERTEXES"), start);
+    let segs_lump = wad.find_lump_after(lump_name_from_slice("SEGS"), start);
+    let ssectors_lump = wad.find_lump_after(lump_name_from_slice("SSECTORS"), start);
+    let nodes_lump = wad.find_lump_after(lump_name_from_slice("NODES"), start);
+    let sectors_lump = wad.find_lump_after(lump_name_from_slice("SECTORS"), start);
 
     if things_lump < 0 || linedefs_lump < 0 || sidedefs_lump < 0 || vertexes_lump < 0
       || segs_lump < 0 || ssectors_lump < 0 || nodes_lump < 0 || sectors_lump < 0 {
-      return LevelLoadResult.Err { code: 2 }
+      return LevelLoadResult.Err { code: 2 };
     }
 
-    var vertices: Vec<Vertex, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var sectors: Vec<Sector, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var sidedefs: Vec<Sidedef, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var linedefs: Vec<Linedef, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var segs: Vec<Seg, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var subsectors: Vec<Subsector, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var nodes: Vec<BspNode, SystemAllocator> = Vec.new(SystemAllocator.new())
-    var things: Vec<MapThing, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var vertices: Vec<Vertex, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var sectors: Vec<Sector, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var sidedefs: Vec<Sidedef, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var linedefs: Vec<Linedef, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var segs: Vec<Seg, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var subsectors: Vec<Subsector, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var nodes: Vec<BspNode, SystemAllocator> = Vec.new(SystemAllocator.new());
+    var things: Vec<MapThing, SystemAllocator> = Vec.new(SystemAllocator.new());
 
     with w = &wad {
       // 1. VERTEXES (4 bytes)
-      let vdata = w.lump_slice(vertexes_lump as usize)
-      var vi: usize = 0
+      let vdata = w.lump_slice(vertexes_lump as usize);
+      var vi: usize = 0;
       while vi + 4 <= vdata.len() {
-        let vx = (read_i16_le(vdata, vi) as i32) << 16
-        let vy = (read_i16_le(vdata, vi + 2) as i32) << 16
-        assert(vertices.push(Vertex { x: vx, y: vy }))
-        vi = vi + 4
+        let vx = (read_i16_le(vdata, vi) as i32) << 16;
+        let vy = (read_i16_le(vdata, vi + 2) as i32) << 16;
+        assert(vertices.push(Vertex { x: vx, y: vy }));
+        vi = vi + 4;
       }
 
       // 2. SECTORS (26 bytes)
-      let sdata = w.lump_slice(sectors_lump as usize)
-      var si: usize = 0
+      let sdata = w.lump_slice(sectors_lump as usize);
+      var si: usize = 0;
       while si + 26 <= sdata.len() {
-        let fh = (read_i16_le(sdata, si) as i32) << 16
-        let ch = (read_i16_le(sdata, si + 2) as i32) << 16
-        let ff = tex.find_flat(lump_name_from_wad(sdata, si + 4))
-        let cf = tex.find_flat(lump_name_from_wad(sdata, si + 12))
-        let light = read_i16_le(sdata, si + 20) as i32
-        let spec = read_i16_le(sdata, si + 22) as i32
-        let tag = read_i16_le(sdata, si + 24) as i32
+        let fh = (read_i16_le(sdata, si) as i32) << 16;
+        let ch = (read_i16_le(sdata, si + 2) as i32) << 16;
+        let ff = tex.find_flat(lump_name_from_wad(sdata, si + 4));
+        let cf = tex.find_flat(lump_name_from_wad(sdata, si + 12));
+        let light = read_i16_le(sdata, si + 20) as i32;
+        let spec = read_i16_le(sdata, si + 22) as i32;
+        let tag = read_i16_le(sdata, si + 24) as i32;
         assert(sectors.push(Sector {
           floor_height: fh,
           ceiling_height: ch,
@@ -253,20 +253,20 @@ struct Level : Linear {
           light_level: light,
           special: spec,
           tag: tag,
-        }))
-        si = si + 26
+        }));
+        si = si + 26;
       }
 
       // 3. SIDEDEFS (30 bytes)
-      let sddata = w.lump_slice(sidedefs_lump as usize)
-      var sdi: usize = 0
+      let sddata = w.lump_slice(sidedefs_lump as usize);
+      var sdi: usize = 0;
       while sdi + 30 <= sddata.len() {
-        let xo = (read_i16_le(sddata, sdi) as i32) << 16
-        let yo = (read_i16_le(sddata, sdi + 2) as i32) << 16
-        let top = tex.find_texture(lump_name_from_wad(sddata, sdi + 4))
-        let bot = tex.find_texture(lump_name_from_wad(sddata, sdi + 12))
-        let mid = tex.find_texture(lump_name_from_wad(sddata, sdi + 20))
-        let sec = read_u16_le(sddata, sdi + 28) as i32
+        let xo = (read_i16_le(sddata, sdi) as i32) << 16;
+        let yo = (read_i16_le(sddata, sdi + 2) as i32) << 16;
+        let top = tex.find_texture(lump_name_from_wad(sddata, sdi + 4));
+        let bot = tex.find_texture(lump_name_from_wad(sddata, sdi + 12));
+        let mid = tex.find_texture(lump_name_from_wad(sddata, sdi + 20));
+        let sec = read_u16_le(sddata, sdi + 28) as i32;
         assert(sidedefs.push(Sidedef {
           x_offset: xo,
           y_offset: yo,
@@ -274,32 +274,32 @@ struct Level : Linear {
           bottom_tex: bot,
           mid_tex: mid,
           sector: sec,
-        }))
-        sdi = sdi + 30
+        }));
+        sdi = sdi + 30;
       }
 
       // 4. LINEDEFS (14 bytes)
-      let ldata = w.lump_slice(linedefs_lump as usize)
-      var li: usize = 0
+      let ldata = w.lump_slice(linedefs_lump as usize);
+      var li: usize = 0;
       while li + 14 <= ldata.len() {
-        let v1 = read_u16_le(ldata, li) as i32
-        let v2 = read_u16_le(ldata, li + 2) as i32
-        let flags = read_u16_le(ldata, li + 4)
-        let spec = read_i16_le(ldata, li + 6) as i32
-        let tag = read_i16_le(ldata, li + 8) as i32
-        let s0_raw = read_u16_le(ldata, li + 10)
-        let s1_raw = read_u16_le(ldata, li + 12)
-        var fs_idx: i32 = -1
-        var bs_idx: i32 = -1
-        var fsec: i32 = -1
-        var bsec: i32 = -1
+        let v1 = read_u16_le(ldata, li) as i32;
+        let v2 = read_u16_le(ldata, li + 2) as i32;
+        let flags = read_u16_le(ldata, li + 4);
+        let spec = read_i16_le(ldata, li + 6) as i32;
+        let tag = read_i16_le(ldata, li + 8) as i32;
+        let s0_raw = read_u16_le(ldata, li + 10);
+        let s1_raw = read_u16_le(ldata, li + 12);
+        var fs_idx: i32 = -1;
+        var bs_idx: i32 = -1;
+        var fsec: i32 = -1;
+        var bsec: i32 = -1;
         if s0_raw != 0xFFFF && (s0_raw as usize) < sidedefs.len() {
-          fs_idx = s0_raw as i32
-          fsec = sidedefs.get(s0_raw as usize).sector
+          fs_idx = s0_raw as i32;
+          fsec = sidedefs.get(s0_raw as usize).sector;
         }
         if s1_raw != 0xFFFF && (s1_raw as usize) < sidedefs.len() {
-          bs_idx = s1_raw as i32
-          bsec = sidedefs.get(s1_raw as usize).sector
+          bs_idx = s1_raw as i32;
+          bsec = sidedefs.get(s1_raw as usize).sector;
         }
         assert(linedefs.push(Linedef {
           v1: v1,
@@ -312,37 +312,37 @@ struct Level : Linear {
           front_sector: fsec,
           back_sector: bsec,
           seen: false,
-        }))
-        li = li + 14
+        }));
+        li = li + 14;
       }
 
       // 5. SEGS (12 bytes)
-      let segdata = w.lump_slice(segs_lump as usize)
-      var gi: usize = 0
+      let segdata = w.lump_slice(segs_lump as usize);
+      var gi: usize = 0;
       while gi + 12 <= segdata.len() {
-        let v1 = read_u16_le(segdata, gi) as i32
-        let v2 = read_u16_le(segdata, gi + 2) as i32
-        let ang_raw = read_i16_le(segdata, gi + 4) as i32
-        let ang: u32 = ((ang_raw << 16) as u32)
-        let ldef_idx = read_u16_le(segdata, gi + 6) as i32
-        let side = read_i16_le(segdata, gi + 8) as i32
-        let off = (read_i16_le(segdata, gi + 10) as i32) << 16
-        var fside: i32 = -1
-        var bside: i32 = -1
-        var fsec: i32 = -1
-        var bsec: i32 = -1
+        let v1 = read_u16_le(segdata, gi) as i32;
+        let v2 = read_u16_le(segdata, gi + 2) as i32;
+        let ang_raw = read_i16_le(segdata, gi + 4) as i32;
+        let ang: u32 = ((ang_raw << 16) as u32);
+        let ldef_idx = read_u16_le(segdata, gi + 6) as i32;
+        let side = read_i16_le(segdata, gi + 8) as i32;
+        let off = (read_i16_le(segdata, gi + 10) as i32) << 16;
+        var fside: i32 = -1;
+        var bside: i32 = -1;
+        var fsec: i32 = -1;
+        var bsec: i32 = -1;
         if ldef_idx >= 0 && (ldef_idx as usize) < linedefs.len() {
-          let ld = linedefs.get(ldef_idx as usize)
+          let ld = linedefs.get(ldef_idx as usize);
           if side == 0 {
-            fside = ld.front_side
-            bside = ld.back_side
-            fsec = ld.front_sector
-            bsec = ld.back_sector
+            fside = ld.front_side;
+            bside = ld.back_side;
+            fsec = ld.front_sector;
+            bsec = ld.back_sector;
           } else {
-            fside = ld.back_side
-            bside = ld.front_side
-            fsec = ld.back_sector
-            bsec = ld.front_sector
+            fside = ld.back_side;
+            bside = ld.front_side;
+            fsec = ld.back_sector;
+            bsec = ld.front_sector;
           }
         }
         assert(segs.push(Seg {
@@ -356,31 +356,31 @@ struct Level : Linear {
           back_side: bside,
           front_sector: fsec,
           back_sector: bsec,
-        }))
-        gi = gi + 12
+        }));
+        gi = gi + 12;
       }
 
       // 6. SSECTORS (4 bytes)
-      let ssdata = w.lump_slice(ssectors_lump as usize)
-      var ssi: usize = 0
+      let ssdata = w.lump_slice(ssectors_lump as usize);
+      var ssi: usize = 0;
       while ssi + 4 <= ssdata.len() {
-        let num = read_u16_le(ssdata, ssi) as usize
-        let first = read_u16_le(ssdata, ssi + 2) as usize
-        var sec: i32 = 0
+        let num = read_u16_le(ssdata, ssi) as usize;
+        let first = read_u16_le(ssdata, ssi + 2) as usize;
+        var sec: i32 = 0;
         if first < segs.len() {
-          sec = segs.get(first).front_sector
+          sec = segs.get(first).front_sector;
         }
         assert(subsectors.push(Subsector {
           num_segs: num,
           first_seg: first,
           sector: sec,
-        }))
-        ssi = ssi + 4
+        }));
+        ssi = ssi + 4;
       }
 
       // 7. NODES (28 bytes)
-      let ndata = w.lump_slice(nodes_lump as usize)
-      var ni: usize = 0
+      let ndata = w.lump_slice(nodes_lump as usize);
+      var ni: usize = 0;
       while ni + 28 <= ndata.len() {
         assert(nodes.push(BspNode {
           x: (read_i16_le(ndata, ni) as i32) << 16,
@@ -397,33 +397,33 @@ struct Level : Linear {
           l_right: (read_i16_le(ndata, ni + 22) as i32) << 16,
           right_child: read_u16_le(ndata, ni + 24),
           left_child: read_u16_le(ndata, ni + 26),
-        }))
-        ni = ni + 28
+        }));
+        ni = ni + 28;
       }
 
       // 8. THINGS (10 bytes)
-      let tdata = w.lump_slice(things_lump as usize)
-      var ti: usize = 0
+      let tdata = w.lump_slice(things_lump as usize);
+      var ti: usize = 0;
       while ti + 10 <= tdata.len() {
-        let tx = (read_i16_le(tdata, ti) as i32) << 16
-        let ty = (read_i16_le(tdata, ti + 2) as i32) << 16
-        let deg = read_i16_le(tdata, ti + 4) as i32
-        var step = deg / 45
-        step = step % 8
+        let tx = (read_i16_le(tdata, ti) as i32) << 16;
+        let ty = (read_i16_le(tdata, ti + 2) as i32) << 16;
+        let deg = read_i16_le(tdata, ti + 4) as i32;
+        var step = deg / 45;
+        step = step % 8;
         if step < 0 {
-          step = step + 8
+          step = step + 8;
         }
-        let ang: u32 = (step as u32) * ANG45
-        let kind = read_i16_le(tdata, ti + 6) as i32
-        let opts = read_u16_le(tdata, ti + 8)
+        let ang: u32 = (step as u32) * ANG45;
+        let kind = read_i16_le(tdata, ti + 6) as i32;
+        let opts = read_u16_le(tdata, ti + 8);
         assert(things.push(MapThing {
           x: tx,
           y: ty,
           angle: ang,
           kind: kind,
           options: opts,
-        }))
-        ti = ti + 10
+        }));
+        ti = ti + 10;
       }
     }
 
@@ -438,108 +438,108 @@ struct Level : Linear {
         nodes: nodes,
         things: things,
       },
-    }
+    };
   }
 
-  fn vertex(&self, idx: usize) -> Vertex { return self.vertices.get(idx) }
-  fn sector(&self, idx: usize) -> Sector { return self.sectors.get(idx) }
-  fn set_sector(&!self, idx: usize, s: Sector) { self.sectors.set(idx, s) }
-  fn sector_count(&self) -> usize { return self.sectors.len() }
-  fn sidedef(&self, idx: usize) -> Sidedef { return self.sidedefs.get(idx) }
-  fn linedef(&self, idx: usize) -> Linedef { return self.linedefs.get(idx) }
-  fn set_linedef(&!self, idx: usize, ld: Linedef) { self.linedefs.set(idx, ld) }
-  fn linedef_count(&self) -> usize { return self.linedefs.len() }
-  fn seg(&self, idx: usize) -> Seg { return self.segs.get(idx) }
-  fn subsector(&self, idx: usize) -> Subsector { return self.subsectors.get(idx) }
-  fn node(&self, idx: usize) -> BspNode { return self.nodes.get(idx) }
-  fn node_count(&self) -> usize { return self.nodes.len() }
-  fn thing(&self, idx: usize) -> MapThing { return self.things.get(idx) }
-  fn thing_count(&self) -> usize { return self.things.len() }
+  fn vertex(self: Ref<Self>, idx: usize) -> Vertex { return self.vertices.get(idx); }
+  fn sector(self: Ref<Self>, idx: usize) -> Sector { return self.sectors.get(idx); }
+  fn set_sector(self: Mut<Self>, idx: usize, s: Sector) { self.sectors.set(idx, s); }
+  fn sector_count(self: Ref<Self>) -> usize { return self.sectors.len(); }
+  fn sidedef(self: Ref<Self>, idx: usize) -> Sidedef { return self.sidedefs.get(idx); }
+  fn linedef(self: Ref<Self>, idx: usize) -> Linedef { return self.linedefs.get(idx); }
+  fn set_linedef(self: Mut<Self>, idx: usize, ld: Linedef) { self.linedefs.set(idx, ld); }
+  fn linedef_count(self: Ref<Self>) -> usize { return self.linedefs.len(); }
+  fn seg(self: Ref<Self>, idx: usize) -> Seg { return self.segs.get(idx); }
+  fn subsector(self: Ref<Self>, idx: usize) -> Subsector { return self.subsectors.get(idx); }
+  fn node(self: Ref<Self>, idx: usize) -> BspNode { return self.nodes.get(idx); }
+  fn node_count(self: Ref<Self>) -> usize { return self.nodes.len(); }
+  fn thing(self: Ref<Self>, idx: usize) -> MapThing { return self.things.get(idx); }
+  fn thing_count(self: Ref<Self>) -> usize { return self.things.len(); }
 
-  fn point_in_subsector(&self, x: i32, y: i32) -> usize {
-    let n = self.nodes.len()
+  fn point_in_subsector(self: Ref<Self>, x: i32, y: i32) -> usize {
+    let n = self.nodes.len();
     if n == 0 {
-      return 0
+      return 0;
     }
-    var child: u16 = (n - 1) as u16
+    var child: u16 = (n - 1) as u16;
     while (child & NF_SUBSECTOR) == 0 {
-      let node = self.nodes.get(child as usize)
-      let side = node_point_on_side(node, x, y)
+      let node = self.nodes.get(child as usize);
+      let side = node_point_on_side(node, x, y);
       if side == 0 {
-        child = node.right_child
+        child = node.right_child;
       } else {
-        child = node.left_child
+        child = node.left_child;
       }
     }
-    return (child & 0x7FFF) as usize
+    return (child & 0x7FFF) as usize;
   }
 
-  fn sector_at(&self, x: i32, y: i32) -> i32 {
+  fn sector_at(self: Ref<Self>, x: i32, y: i32) -> i32 {
     if self.subsectors.len() == 0 {
-      return 0
+      return 0;
     }
-    let ss_idx = self.point_in_subsector(x, y)
-    return self.subsectors.get(ss_idx).sector
+    let ss_idx = self.point_in_subsector(x, y);
+    return self.subsectors.get(ss_idx).sector;
   }
 
-  fn lowest_neighbor_ceiling(&self, sector_idx: i32) -> i32 {
-    var lowest = FIXED_MAX
-    var i: usize = 0
-    let n = self.linedefs.len()
+  fn lowest_neighbor_ceiling(self: Ref<Self>, sector_idx: i32) -> i32 {
+    var lowest = FIXED_MAX;
+    var i: usize = 0;
+    let n = self.linedefs.len();
     while i < n {
-      let ld = self.linedefs.get(i)
+      let ld = self.linedefs.get(i);
       if ld.front_sector == sector_idx && ld.back_sector >= 0 {
-        let h = self.sectors.get(ld.back_sector as usize).ceiling_height
+        let h = self.sectors.get(ld.back_sector as usize).ceiling_height;
         if h < lowest {
-          lowest = h
+          lowest = h;
         }
       } else if ld.back_sector == sector_idx && ld.front_sector >= 0 {
-        let h = self.sectors.get(ld.front_sector as usize).ceiling_height
+        let h = self.sectors.get(ld.front_sector as usize).ceiling_height;
         if h < lowest {
-          lowest = h
+          lowest = h;
         }
       }
-      i = i + 1
+      i = i + 1;
     }
     if lowest == FIXED_MAX {
-      return self.sectors.get(sector_idx as usize).floor_height
+      return self.sectors.get(sector_idx as usize).floor_height;
     }
-    return lowest
+    return lowest;
   }
 
-  fn lowest_neighbor_floor(&self, sector_idx: i32) -> i32 {
-    var lowest = self.sectors.get(sector_idx as usize).floor_height
-    var i: usize = 0
-    let n = self.linedefs.len()
+  fn lowest_neighbor_floor(self: Ref<Self>, sector_idx: i32) -> i32 {
+    var lowest = self.sectors.get(sector_idx as usize).floor_height;
+    var i: usize = 0;
+    let n = self.linedefs.len();
     while i < n {
-      let ld = self.linedefs.get(i)
+      let ld = self.linedefs.get(i);
       if ld.front_sector == sector_idx && ld.back_sector >= 0 {
-        let h = self.sectors.get(ld.back_sector as usize).floor_height
+        let h = self.sectors.get(ld.back_sector as usize).floor_height;
         if h < lowest {
-          lowest = h
+          lowest = h;
         }
       } else if ld.back_sector == sector_idx && ld.front_sector >= 0 {
-        let h = self.sectors.get(ld.front_sector as usize).floor_height
+        let h = self.sectors.get(ld.front_sector as usize).floor_height;
         if h < lowest {
-          lowest = h
+          lowest = h;
         }
       }
-      i = i + 1
+      i = i + 1;
     }
-    return lowest
+    return lowest;
   }
 
   fn free(lvl: Level) {
     match lvl {
       Level { vertices, sectors, sidedefs, linedefs, segs, subsectors, nodes, things } => {
-        Vec.free(vertices)
-        Vec.free(sectors)
-        Vec.free(sidedefs)
-        Vec.free(linedefs)
-        Vec.free(segs)
-        Vec.free(subsectors)
-        Vec.free(nodes)
-        Vec.free(things)
+        Vec.free(vertices);
+        Vec.free(sectors);
+        Vec.free(sidedefs);
+        Vec.free(linedefs);
+        Vec.free(segs);
+        Vec.free(subsectors);
+        Vec.free(nodes);
+        Vec.free(things);
       }
     }
   }

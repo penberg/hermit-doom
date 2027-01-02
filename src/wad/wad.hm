@@ -1,8 +1,8 @@
 //! DOOM WAD archive loader and little-endian binary helpers.
 
-import std.alloc
-import std.vec
-import std.fs
+import std.alloc;
+import std.vec;
+import std.fs;
 
 export {
   read_i16_le,
@@ -34,31 +34,31 @@ export {
 
 fn ascii_upper(b: u8) -> u8 {
   if b >= 'a' && b <= 'z' {
-    return b - 32
+    return b - 32;
   }
-  return b
+  return b;
 }
 
 fn read_u16_le<R: Region>(data: Slice<u8, R>, off: usize) -> u16 {
-  let b0: u16 = data.get(off) as u16
-  let b1: u16 = data.get(off + 1) as u16
-  return b0 | (b1 << 8)
+  let b0: u16 = data.get(off) as u16;
+  let b1: u16 = data.get(off + 1) as u16;
+  return b0 | (b1 << 8);
 }
 
 fn read_i16_le<R: Region>(data: Slice<u8, R>, off: usize) -> i16 {
-  return read_u16_le(data, off) as i16
+  return read_u16_le(data, off) as i16;
 }
 
 fn read_u32_le<R: Region>(data: Slice<u8, R>, off: usize) -> u32 {
-  let b0: u32 = data.get(off) as u32
-  let b1: u32 = data.get(off + 1) as u32
-  let b2: u32 = data.get(off + 2) as u32
-  let b3: u32 = data.get(off + 3) as u32
-  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+  let b0: u32 = data.get(off) as u32;
+  let b1: u32 = data.get(off + 1) as u32;
+  let b2: u32 = data.get(off + 2) as u32;
+  let b3: u32 = data.get(off + 3) as u32;
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
 fn read_i32_le<R: Region>(data: Slice<u8, R>, off: usize) -> i32 {
-  return read_u32_le(data, off) as i32
+  return read_u32_le(data, off) as i32;
 }
 
 /// Canonical 8-byte uppercased WAD lump name packed into a `u64`.
@@ -66,62 +66,62 @@ struct LumpName : Free + Eq {
   packed: u64,
 
   fn empty() -> LumpName {
-    return LumpName { packed: 0 }
+    return LumpName { packed: 0 };
   }
 
   fn from_packed(packed: u64) -> LumpName {
-    return LumpName { packed: packed }
+    return LumpName { packed: packed };
   }
 
-  fn is_empty(&self) -> bool {
+  fn is_empty(self: Ref<Self>) -> bool {
     // Empty name or DOOM's "-" placeholder for missing wall textures.
-    return self.packed == 0 || self.packed == ('-' as u64)
+    return self.packed == 0 || self.packed == ('-' as u64);
   }
 
-  fn byte_at(&self, idx: usize) -> u8 {
+  fn byte_at(self: Ref<Self>, idx: usize) -> u8 {
     if idx >= 8 {
-      return 0
+      return 0;
     }
-    return ((self.packed >> ((idx as u64) * 8)) & 0xFF) as u8
+    return ((self.packed >> ((idx as u64) * 8)) & 0xFF) as u8;
   }
 
-  fn starts_with4(&self, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+  fn starts_with4(self: Ref<Self>, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
     return self.byte_at(0) == ascii_upper(b0)
       && self.byte_at(1) == ascii_upper(b1)
       && self.byte_at(2) == ascii_upper(b2)
-      && self.byte_at(3) == ascii_upper(b3)
+      && self.byte_at(3) == ascii_upper(b3);
   }
 }
 
 fn lump_name_from_slice<R: Region>(s: Slice<u8, R>) -> LumpName {
-  var acc: u64 = 0
-  var i: usize = 0
-  let n = s.len()
+  var acc: u64 = 0;
+  var i: usize = 0;
+  let n = s.len();
   while i < 8 && i < n {
-    let ch = s.get(i)
+    let ch = s.get(i);
     if ch == 0 {
-      break
+      break;
     }
-    let up = ascii_upper(ch) as u64
-    acc = acc | (up << ((i as u64) * 8))
-    i = i + 1
+    let up = ascii_upper(ch) as u64;
+    acc = acc | (up << ((i as u64) * 8));
+    i = i + 1;
   }
-  return LumpName.from_packed(acc)
+  return LumpName.from_packed(acc);
 }
 
 fn lump_name_from_wad<R: Region>(data: Slice<u8, R>, off: usize) -> LumpName {
-  var acc: u64 = 0
-  var i: usize = 0
+  var acc: u64 = 0;
+  var i: usize = 0;
   while i < 8 && off + i < data.len() {
-    let ch = data.get(off + i)
+    let ch = data.get(off + i);
     if ch == 0 {
-      break
+      break;
     }
-    let up = ascii_upper(ch) as u64
-    acc = acc | (up << ((i as u64) * 8))
-    i = i + 1
+    let up = ascii_upper(ch) as u64;
+    acc = acc | (up << ((i as u64) * 8));
+    i = i + 1;
   }
-  return LumpName.from_packed(acc)
+  return LumpName.from_packed(acc);
 }
 
 /// Directory entry for a single WAD lump.
@@ -142,35 +142,35 @@ struct Wad : Linear {
   lumps: Vec<WadLump, SystemAllocator>,
 
   fn from_bytes(bytes: Vec<u8, SystemAllocator>) -> WadLoadResult {
-    var data = bytes
-    var ok = true
-    var num_lumps: usize = 0
-    var dir_off: usize = 0
-    let total_len = data.len()
+    var data = bytes;
+    var ok = true;
+    var num_lumps: usize = 0;
+    var dir_off: usize = 0;
+    let total_len = data.len();
 
     if total_len < 12 {
-      ok = false
+      ok = false;
     } else {
       with d = &data {
-        let s = d.as_slice()
-        let m0 = s.get(0)
-        let m1 = s.get(1)
-        let m2 = s.get(2)
-        let m3 = s.get(3)
-        let is_iwad = m0 == 'I' && m1 == 'W' && m2 == 'A' && m3 == 'D'
-        let is_pwad = m0 == 'P' && m1 == 'W' && m2 == 'A' && m3 == 'D'
+        let s = d.as_slice();
+        let m0 = s.get(0);
+        let m1 = s.get(1);
+        let m2 = s.get(2);
+        let m3 = s.get(3);
+        let is_iwad = m0 == 'I' && m1 == 'W' && m2 == 'A' && m3 == 'D';
+        let is_pwad = m0 == 'P' && m1 == 'W' && m2 == 'A' && m3 == 'D';
         if !is_iwad && !is_pwad {
-          ok = false
+          ok = false;
         } else {
-          let nl = read_i32_le(s, 4)
-          let off = read_i32_le(s, 8)
+          let nl = read_i32_le(s, 4);
+          let off = read_i32_le(s, 8);
           if nl < 0 || off < 0 {
-            ok = false
+            ok = false;
           } else {
-            num_lumps = nl as usize
-            dir_off = off as usize
+            num_lumps = nl as usize;
+            dir_off = off as usize;
             if dir_off > total_len || num_lumps * 16 > total_len - dir_off {
-              ok = false
+              ok = false;
             }
           }
         }
@@ -178,125 +178,125 @@ struct Wad : Linear {
     }
 
     if !ok {
-      Vec.free(data)
-      return WadLoadResult.Err { code: 2 }
+      Vec.free(data);
+      return WadLoadResult.Err { code: 2 };
     }
 
-    var lumps: Vec<WadLump, SystemAllocator> = Vec.new(SystemAllocator.new())
+    var lumps: Vec<WadLump, SystemAllocator> = Vec.new(SystemAllocator.new());
     if !lumps.reserve(num_lumps) {
-      Vec.free(lumps)
-      Vec.free(data)
-      return WadLoadResult.Err { code: 3 }
+      Vec.free(lumps);
+      Vec.free(data);
+      return WadLoadResult.Err { code: 3 };
     }
 
     with d = &data {
-      let s = d.as_slice()
-      var i: usize = 0
+      let s = d.as_slice();
+      var i: usize = 0;
       while i < num_lumps {
-        let entry_off = dir_off + i * 16
-        let fpos = read_i32_le(s, entry_off)
-        let fsize = read_i32_le(s, entry_off + 4)
-        let name = lump_name_from_wad(s, entry_off + 8)
-        var uoff: usize = 0
-        var usize_len: usize = 0
+        let entry_off = dir_off + i * 16;
+        let fpos = read_i32_le(s, entry_off);
+        let fsize = read_i32_le(s, entry_off + 4);
+        let name = lump_name_from_wad(s, entry_off + 8);
+        var uoff: usize = 0;
+        var usize_len: usize = 0;
         if fpos >= 0 && fsize >= 0 {
-          let p = fpos as usize
-          let sz = fsize as usize
+          let p = fpos as usize;
+          let sz = fsize as usize;
           if p <= total_len && sz <= total_len - p {
-            uoff = p
-            usize_len = sz
+            uoff = p;
+            usize_len = sz;
           }
         }
         assert(lumps.push(WadLump {
           offset: uoff,
           size: usize_len,
           name: name,
-        }))
-        i = i + 1
+        }));
+        i = i + 1;
       }
     }
 
     return WadLoadResult.Ok {
       wad: Wad { data: data, lumps: lumps },
-    }
+    };
   }
 
-  fn lump_count(&self) -> usize {
-    return self.lumps.len()
+  fn lump_count(self: Ref<Self>) -> usize {
+    return self.lumps.len();
   }
 
-  fn lump_info(&self, idx: usize) -> WadLump {
-    return self.lumps.get(idx)
+  fn lump_info(self: Ref<Self>, idx: usize) -> WadLump {
+    return self.lumps.get(idx);
   }
 
   /// Find a lump by name, searching backwards (last matching entry wins).
-  fn find_lump(&self, name: LumpName) -> i32 {
-    var i = self.lumps.len()
+  fn find_lump(self: Ref<Self>, name: LumpName) -> i32 {
+    var i = self.lumps.len();
     while i > 0 {
-      i = i - 1
-      let entry = self.lumps.get(i)
+      i = i - 1;
+      let entry = self.lumps.get(i);
       if entry.name == name {
-        return i as i32
+        return i as i32;
       }
     }
-    return -1
+    return -1;
   }
 
   /// Find the first lump matching `name` starting at `start` (for map sub-lumps).
-  fn find_lump_after(&self, name: LumpName, start: usize) -> i32 {
-    var i = start
-    let n = self.lumps.len()
-    var limit = start + 12
+  fn find_lump_after(self: Ref<Self>, name: LumpName, start: usize) -> i32 {
+    var i = start;
+    let n = self.lumps.len();
+    var limit = start + 12;
     if limit > n {
-      limit = n
+      limit = n;
     }
     while i < limit {
-      let entry = self.lumps.get(i)
+      let entry = self.lumps.get(i);
       if entry.name == name {
-        return i as i32
+        return i as i32;
       }
-      i = i + 1
+      i = i + 1;
     }
-    return -1
+    return -1;
   }
 
-  fn find_lump_between(&self, name: LumpName, start: usize, end: usize) -> i32 {
-    var i = start
-    var limit = end
+  fn find_lump_between(self: Ref<Self>, name: LumpName, start: usize, end: usize) -> i32 {
+    var i = start;
+    var limit = end;
     if limit > self.lumps.len() {
-      limit = self.lumps.len()
+      limit = self.lumps.len();
     }
     while i < limit {
       if self.lumps.get(i).name == name {
-        return i as i32
+        return i as i32;
       }
-      i = i + 1
+      i = i + 1;
     }
-    return -1
+    return -1;
   }
 
   /// Zero-copy slice of a lump's raw bytes tied to the WAD's lexical region.
-  fn lump_slice<R: Region>(&self in R, idx: usize) -> Slice<u8, R> {
-    let entry = self.lumps.get(idx)
-    let all = self.data.as_slice()
-    return all.slice(entry.offset, entry.offset + entry.size)
+  fn lump_slice<R: Region>(self: Ref<Self, R>, idx: usize) -> Slice<u8, R> {
+    let entry = self.lumps.get(idx);
+    let all = self.data.as_slice();
+    return all.slice(entry.offset, entry.offset + entry.size);
   }
 
   fn free(w: Wad) {
     match w {
       Wad { data, lumps } => {
-        Vec.free(data)
-        Vec.free(lumps)
+        Vec.free(data);
+        Vec.free(lumps);
       }
     }
   }
 }
 
 fn wad_load<R: Region>(path: Slice<u8, R>) uses Fs -> WadLoadResult {
-  var bytes: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new())
-  if !read_file(path, bytes) {
-    Vec.free(bytes)
-    return WadLoadResult.Err { code: 1 }
+  var bytes: Vec<u8, SystemAllocator> = Vec.new(SystemAllocator.new());
+  if !read_file(path, &!bytes) {
+    Vec.free(bytes);
+    return WadLoadResult.Err { code: 1 };
   }
-  return Wad.from_bytes(bytes)
+  return Wad.from_bytes(bytes);
 }

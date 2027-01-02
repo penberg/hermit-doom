@@ -29,7 +29,7 @@ A clean, modular DOOM implementation written in pure [Hermit](https://github.com
 
 ## Building & Running
 
-Requires `hc` in `PATH`, X11 development libraries (`pkg-config x11`), and `doom1.wad` in the repository root.
+Requires `hermit` in `PATH`, X11 development libraries (`pkg-config x11`), and `doom1.wad` in the repository root.
 
 ```bash
 make build       # Compile ./hermit-doom

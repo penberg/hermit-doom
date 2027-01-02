@@ -1,5 +1,5 @@
-HC ?= hc
-HCFLAGS ?= -D_POSIX_C_SOURCE=199309L --pkg-config x11
+HERMIT ?= hermit
+HERMIT_FLAGS ?= -D_POSIX_C_SOURCE=199309L --pkg-config x11
 
 .PHONY: all build check test run screenshot video gif clean
 
@@ -8,17 +8,17 @@ all: build
 build: hermit-doom
 
 hermit-doom: $(wildcard src/*.hm src/*/*.hm)
-	$(HC) $(HCFLAGS) src/main.hm -o hermit-doom
+	$(HERMIT) build $(HERMIT_FLAGS) src/main.hm -o hermit-doom
 
 check:
-	$(HC) $(HCFLAGS) --check src/main.hm
-	$(HC) --check src/test_main.hm
+	$(HERMIT) build $(HERMIT_FLAGS) --emit-llvm src/main.hm -o /dev/null
+	$(HERMIT) build --emit-llvm src/test_main.hm -o /dev/null
 
 test: hermit-doom-test
 	./hermit-doom-test
 
 hermit-doom-test: $(wildcard src/*.hm src/*/*.hm)
-	$(HC) src/test_main.hm -o hermit-doom-test
+	$(HERMIT) build src/test_main.hm -o hermit-doom-test
 
 run: hermit-doom
 	./hermit-doom

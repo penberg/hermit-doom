@@ -17,47 +17,47 @@ export {
   isqrt_u64,
 }
 
-const FRACBITS: i32 = 16
-const FRACUNIT: i32 = 65536
-const FIXED_MAX: i32 = 2147483647
-const FIXED_MIN: i32 = -2147483648
+const FRACBITS: i32 = 16;
+const FRACUNIT: i32 = 65536;
+const FIXED_MAX: i32 = 2147483647;
+const FIXED_MIN: i32 = -2147483648;
 
 fn fixed_from_int(n: i32) -> i32 {
-  return n << 16
+  return n << 16;
 }
 
 fn fixed_to_int(x: i32) -> i32 {
-  return x >> 16
+  return x >> 16;
 }
 
 fn fixed_abs(x: i32) -> r: i32
   ensures r >= 0
 {
   if x == FIXED_MIN {
-    return FIXED_MAX
+    return FIXED_MAX;
   }
   if x < 0 {
-    return 0 - x
+    return 0 - x;
   }
-  return x
+  return x;
 }
 
 fn fixed_min(a: i32, b: i32) -> r: i32
   ensures r <= a && r <= b
 {
   if a < b {
-    return a
+    return a;
   }
-  return b
+  return b;
 }
 
 fn fixed_max(a: i32, b: i32) -> r: i32
   ensures r >= a && r >= b
 {
   if a > b {
-    return a
+    return a;
   }
-  return b
+  return b;
 }
 
 fn fixed_clamp(x: i32, lo: i32, hi: i32) -> r: i32
@@ -65,64 +65,64 @@ fn fixed_clamp(x: i32, lo: i32, hi: i32) -> r: i32
   ensures r >= lo && r <= hi
 {
   if x < lo {
-    return lo
+    return lo;
   }
   if x > hi {
-    return hi
+    return hi;
   }
-  return x
+  return x;
 }
 
 fn fixed_mul(a: i32, b: i32) -> i32 {
-  let prod: i64 = (a as i64) * (b as i64)
-  return (prod >> 16) as i32
+  let prod: i64 = (a as i64) * (b as i64);
+  return (prod >> 16) as i32;
 }
 
 fn fixed_div(a: i32, b: i32) -> i32 {
   if b == 0 {
     if a < 0 {
-      return FIXED_MIN
+      return FIXED_MIN;
     }
-    return FIXED_MAX
+    return FIXED_MAX;
   }
-  let abs_a = fixed_abs(a)
-  let abs_b = fixed_abs(b)
+  let abs_a = fixed_abs(a);
+  let abs_b = fixed_abs(b);
   if (abs_a >> 14) >= abs_b {
     if (a ^ b) < 0 {
-      return FIXED_MIN
+      return FIXED_MIN;
     }
-    return FIXED_MAX
+    return FIXED_MAX;
   }
-  let num: i64 = (a as i64) << 16
-  let res: i64 = num / (b as i64)
+  let num: i64 = (a as i64) << 16;
+  let res: i64 = num / (b as i64);
   if res > (FIXED_MAX as i64) {
-    return FIXED_MAX
+    return FIXED_MAX;
   }
   if res < (FIXED_MIN as i64) {
-    return FIXED_MIN
+    return FIXED_MIN;
   }
-  return res as i32
+  return res as i32;
 }
 
 /// Fast DOOM approximate Euclidean distance (`P_AproxDistance`).
 fn approx_dist(dx_in: i32, dy_in: i32) -> i32 {
-  let dx = fixed_abs(dx_in)
-  let dy = fixed_abs(dy_in)
+  let dx = fixed_abs(dx_in);
+  let dy = fixed_abs(dy_in);
   if dx < dy {
-    return dx + dy - (dx >> 1)
+    return dx + dy - (dx >> 1);
   }
-  return dx + dy - (dy >> 1)
+  return dx + dy - (dy >> 1);
 }
 
 fn isqrt_u64(n: u64) -> u64 {
   if n < 2 {
-    return n
+    return n;
   }
-  var x: u64 = n
-  var y: u64 = (x + 1) >> 1
+  var x: u64 = n;
+  var y: u64 = (x + 1) >> 1;
   while y < x {
-    x = y
-    y = (x + n / x) >> 1
+    x = y;
+    y = (x + n / x) >> 1;
   }
-  return x
+  return x;
 }

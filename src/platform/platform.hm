@@ -41,22 +41,22 @@ fn empty_input() -> InputState {
     weapon_select: 0,
     quit: false,
     any_key: false,
-  }
+  };
 }
 
 /// Framebuffer presentation effect.
 effect Video {
-  fn present<R: Region>(rgb: Slice<u32, R>, width: i32, height: i32)
-  fn is_open() -> bool
+  fn present<R: Region>(rgb: Slice<u32, R>, width: i32, height: i32);
+  fn is_open() -> bool;
 }
 
 /// Player input polling effect.
 effect Input {
-  fn poll() -> InputState
+  fn poll() -> InputState;
 }
 
 /// Monotonic clock and frame-pacing effect.
 effect Clock {
-  fn now_ms() -> u64
-  fn sleep_ms(ms: u64)
+  fn now_ms() -> u64;
+  fn sleep_ms(ms: u64);
 }
